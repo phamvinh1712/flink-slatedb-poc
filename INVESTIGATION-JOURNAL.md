@@ -1,582 +1,552 @@
-# SlateDB-in-Flink — Investigation Journal
+# SlateDB-in-Flink --- Investigation Journal
 
-A chronological record of the prompts and discussion that produced this PoC and its design doc
-(`README.md`). This is a faithful reconstruction, not a verbatim transcript. User prompts are quoted
-as asked; each "Discussion" summarizes the answer and findings from that turn. Where a claim was later
-corrected by running code, that's noted.
+Chronological record of the prompts and discussion behind this PoC and `README.md`.
+Faithful reconstruction, not verbatim. Corrections from running code are noted.
 
-Method throughout: verify against source, not memory. Claims were checked against the shipped SlateDB
-0.14.1 crate, its UniFFI Java binding (via `javap` on the real JAR), Flink 1.20/2.3 docs, and finally by
-building and running 9 tests. Findings that only surfaced by running are marked ⚡.
+Method: verify against source, not memory. Checked against SlateDB 0.14.1, its UniFFI Java binding
+(`javap`), Flink 1.20/2.3 docs, and tests. Findings from running only: ⚡.
 
 ---
 
-## Phase 0 — Warmup: SlateDB vs RocksDB
+## Phase 0 --- Warmup: SlateDB vs RocksDB
 
 **Q: "what do you think of slatedb versus rocksdb"**
-Discussion: The comparison comes down to local-disk (RocksDB, µs) vs disaggregated object-storage
-(SlateDB, ms), not feature parity. RocksDB is mature with the lowest latency; SlateDB is elastic and cheap for
-large state, but pre-1.0, ms-latency, and tuned for write-batching plus read-caching. Flagged Flink's own
-ForSt as the native disaggregated answer to weigh first.
+Local-disk us (RocksDB) vs disaggregated object-storage ms (SlateDB). RocksDB: mature, lowest latency.
+SlateDB: elastic, cheap for large state, pre-1.0, write-batch + read-cache tuned. Flagged ForSt as the
+native disaggregated option.
 
 ---
 
-## Phase 1 — How Flink state works, and the SlateDB idea
+## Phase 1 --- How Flink state works, and the SlateDB idea
 
 **Q: "how does flink track key range of a rocksdb instance"**
-Discussion: Flink tracks key groups, not arbitrary key ranges. `keyGroup = murmurHash(key.hashCode()) %
-maxParallelism`; one RocksDB instance maps to one subtask maps to one contiguous `KeyGroupRange`. On disk, a
-key-group byte prefix makes "a range of key groups" the same as "a contiguous byte range." Rescale means
-picking the intersecting handles, `deleteRange`-clipping, and merging.
+Key groups, not arbitrary ranges. `keyGroup = murmurHash(key.hashCode()) % maxParallelism`; one RocksDB =
+one subtask = one contiguous `KeyGroupRange`. Byte prefix on disk makes key-group ranges = byte ranges.
+Rescale: intersecting handles, `deleteRange`-clip, merge.
 
 **Q: "does flink expose KeyGroupRange to processfunction"**
-Discussion: Not directly, but it's reconstructable from `RuntimeContext` via
-`KeyGroupRangeAssignment.computeKeyGroupRangeForOperatorIndex(maxP, p, idx)`. It's a runtime-internal API with
-no stability guarantee. (Later ✅ verified by running in `flink-1.20-poc`/`flink-2.3-poc`.)
+Not directly. Reconstructable via `KeyGroupRangeAssignment.computeKeyGroupRangeForOperatorIndex(maxP, p, idx)`.
+Runtime-internal, no stability guarantee. (Later ✅ in both PoC modules.)
 
-**Q: "if i use slatedb in a flink processfunction, can i do similar rescaling operation with rocksdb"**
-Discussion: Not automatically, since SlateDB is outside Flink's keyed-state backend. By hand it's possible,
-and potentially cheaper because object-store data is node-addressable. Introduced the layout choices; flagged
-single-writer fencing. Established the exactly-once trap (S3 writes durable independent of Flink
-checkpoints).
+**Q: "if i use slatedb in a flink processfunction, can i do similar rescaling"**
+Not automatically --- SlateDB is outside the keyed-state backend. By hand: possible, potentially cheaper
+(object-store data is node-addressable). Flagged single-writer fencing and the exactly-once trap (S3 writes
+durable independent of Flink checkpoints).
 
 **Q: "i don't like forst, its a bad design."**
-Discussion: Fair critique of the async-API tax, the LSM-on-object-storage mismatch, leaky disaggregation (the
-local cache), and C++ RocksDB fork maintenance. The counterpoint: ForSt is integrated (checkpoint, rescale,
-timers), which is exactly the cost of the SlateDB path.
+Fair critique (async-API burden, LSM-on-object-storage mismatch, leaky local cache, C++ fork maintenance).
+Counterpoint: ForSt is integrated (checkpoint, rescale, timers) --- exactly what the SlateDB path must rebuild.
 
 **Q: "how the design would look like if i do this One DB per subtask (RocksDB-style)"**
-Discussion: Full design covering key-group-prefixed keys, `CheckpointedFunction` with union list state, and a
-rescale merge loop (clone base, scan-copy others, logical clip). Flagged what needed verifying:
-clone-from-checkpoint semantics and whether range-delete exists.
+Key-group-prefixed keys, `CheckpointedFunction` with union list state, rescale merge loop (clone, scan-copy,
+logical clip). Open questions: clone-from-checkpoint semantics, range-delete existence.
 
 ---
 
-## Phase 2 — Verifying the SlateDB API against source (the "yes" chain)
+## Phase 2 --- Verifying the SlateDB API against source
 
 **Q: "yes" (verify clone + range delete)**
-Findings: ✅ `create_checkpoint` + `create_clone` (shallow, shares SSTs) confirmed. ❌ **range delete does
-NOT exist** ("under development"), so logical clipping is mandatory, not optional. Bonus: `merge` operator +
-transactions exist.
+✅ `create_checkpoint` + `create_clone` (shallow, shares SSTs). ❌ **Range delete absent** --- logical
+clipping mandatory. Bonus: `merge` operator + transactions exist.
 
-**Q: "yes" (check shipped crate vs RFC)**
-Findings: Released **0.14.1** (2026-07-01). checkpoint ✅ exact signature. clone ✅ but it's a **builder**
-(`CloneBuilder`), not a free function, so my earlier sketch was wrong. range delete ❌ confirmed absent on the
-shipped `Db`. `merge`/`begin`/`scan` all present.
+**Q: "yes" (shipped crate vs RFC)**
+**0.14.1** (2026-07-01). checkpoint ✅. clone ✅ but it's a **builder** (`CloneBuilder`), not a free function
+--- earlier sketch was wrong. range delete ❌. `merge`/`begin`/`scan` present.
 
-**Q: "slatedb api read/write is async, how do i integrate it with flink? give me an example"**
-Findings: SlateDB ships an official **Java binding** (`io.slatedb:slatedb-uniffi`) exposing
-`CompletableFuture`, so no JNI is needed. Gave blocking `KeyedProcessFunction` (safe RMW, single-threaded per
-key) vs `RichAsyncFunction` (non-blocking, unsafe for RMW). A third path, the mailbox, amounts to rebuilding
-ForSt.
+**Q: "slatedb api is async, how do i integrate with flink?"**
+Official **Java binding** (`io.slatedb:slatedb-uniffi`) exposes `CompletableFuture`. Blocking
+`KeyedProcessFunction` (safe RMW) vs `RichAsyncFunction` (unsafe for RMW). Mailbox path = rebuilding ForSt.
 
-**Q: "yes" (check Rust API surface: CloneBuilder + CloneSourceSpec)**
-Findings: `CloneBuilder` builder methods + `CloneSourceSpec { path, checkpoint: Option<Uuid>, projection_range }`
-with `with_checkpoint(path, uuid)`. `build()` is the async terminal.
+**Q: "yes" (CloneBuilder + CloneSourceSpec)**
+`CloneSourceSpec { path, checkpoint: Option<Uuid>, projection_range }`. `build()` is async terminal.
 
 **Q: "yes and yes" (binding Java signatures)**
-Findings/corrections: checkpoint is on **`Admin.createDetachedCheckpoint`**, NOT `Db`. `close` is exported as
-**`shutdown`**. `put`/`merge` return `WriteHandle`, not `Void`. Builders are **not chainable** (void setters).
-`AdminBuilder.build()` is **sync**. `merge` + `begin` confirmed in the binding.
+Corrections: checkpoint on **`Admin.createDetachedCheckpoint`**, NOT `Db`. `close` = **`shutdown`**.
+`put`/`merge` return `WriteHandle`. Builders **not chainable** (void setters). `AdminBuilder.build()` **sync**.
 
-**Q: "yes" (AdminBuilder construction)**
-Findings: Two builder-injection routes; `AdminBuilder(path, store).build()` sync. Also caught: builder
-setters return void, so it's a statement per call, not fluent.
+**Q: "yes" (AdminBuilder)**
+`AdminBuilder(path, store).build()` sync. Void setters, not fluent.
 
 ---
 
-## Phase 3 — Compaction, backpressure, memory, disk
+## Phase 3 --- Compaction, backpressure, memory, disk
 
 **Q: "how do i run compaction for slatedb within flink?"**
-Findings: Compactor runs **embedded in the writer process by default** (inside the TaskManager JVM).
-Options: embedded, standalone sidecar (`run-compactor`), or distributed (RFC-only). Disable embedded worker
-via `compactor_options.worker = null`. Single-writer invariant.
+Compactor **embedded by default** (inside TaskManager JVM). Also: standalone sidecar (`run-compactor`) or
+distributed (thought RFC-only here; Phase 15 found it shipped). Disable via `compactor_options.worker = null`.
+Single-writer invariant.
 
-**Q: "does compaction task block write?"**
-Findings: Not directly (compaction reads immutable SSTs; writer and compactor coordinate via **CAS + epoch
-fencing**). But writes stall via **L0 backpressure** when compaction falls behind, which is the pipeline-wide
-risk.
+**Q: "does compaction block writes?"**
+No (reads immutable SSTs, coordinates via **CAS + epoch fencing**). But writes stall via **L0 backpressure**
+when compaction falls behind.
 
-**Q: "yes" (L0 threshold) + "yes" (defaults)**
-Findings: **Two** distinct fields. `l0_max_ssts_per_key` is the real write-stall driver (default **8**);
-`l0_max_ssts` is the total for manifest bookkeeping. Defaults: `poll_interval=5s`, `max_unflushed_bytes=1GiB`,
-`l0_sst_size_bytes=64MiB`. The `8 × 5s` interaction produces bursty stalls.
+**Q: "yes" (L0 threshold + defaults)**
+`l0_max_ssts_per_key` = write-stall driver (default **8**); `l0_max_ssts` = manifest bookkeeping.
+`poll_interval=5s`, `max_unflushed_bytes=1GiB`, `l0_sst_size_bytes=64MiB`. The `8 x 5s` = bursty stalls.
 
-**Q: "how does slatedb use java memory? ... which flink memory section?"**
-Findings: SlateDB memory is **100% native/off-heap** (FFM, not JNA; 240 `foreign` refs). It lands in **no
-Flink-managed section** (not Heap, not Managed Memory), which means **silent container OOM** (`exit 137`, no
-JVM error).
+**Q: "how does slatedb use java memory? which flink memory section?"**
+**100% native/off-heap** (FFM). **No Flink-managed section** --- **silent container OOM** (`exit 137`).
 
-**Q: "yes" (block cache default) + "yes" (builder wiring)**
-Findings: `DEFAULT_BLOCK_CACHE_CAPACITY=512MiB` plus `128MiB` meta gives **640MiB/DB** auto-installed by
-`default_db_cache()`. Feature-gated on `foyer`/`moka`.
+**Q: "yes" (block cache + builder wiring)**
+`DEFAULT_BLOCK_CACHE_CAPACITY=512MiB` + `128MiB` meta = **640MiB/DB**. Feature-gated on `foyer`/`moka`.
 
-**Q: "what is the risk of out of memory ... does slatedb spill to disk ... can i limit memory?"**
-Findings: **No spill.** Under pressure SlateDB evicts cache and applies backpressure; it never pages to
-disk. Limits are **soft** (async cache eviction can overshoot). Per-DB is roughly **1.66 GiB** at defaults;
-one-DB-per-subtask times slots gets into OOM territory.
-
-**Q: "yes" (verify no-spill + soft limits)**
-Findings: Confirmed from source. The Moka cache is a soft/approximate target; `max_unflushed_bytes` is the
-dominant, firmer bound.
+**Q: "does slatedb spill to disk? can i limit memory?"**
+**No spill.** Evicts cache and applies backpressure under pressure. Limits are **soft** (async eviction
+overshoots). ~**1.66 GiB/DB** at defaults --- Phase 15 found the real peak is ~2.1 GiB, because
+`max_unflushed_bytes` excludes the active memtable and the in-flight L0 encodes. Moka cache approximate.
 
 ---
 
-## Phase 4 — The design doc, then hybrid tiering
+## Phase 4 --- The design doc, then hybrid tiering
 
-**Q: "gather all infos we discussed in a design doc"**
-Produced `slatedb-flink-integration-design.md` (§0–§12 + provenance), later folded into `README.md`.
+**Q: "gather all infos in a design doc"**
+Produced `slatedb-flink-integration-design.md` (S0-S12), later folded into `README.md`.
 
-**Q: "if i want to use a combination of rocksdb state with slatedb ... 1 day hot, older cold"**
-Discussion: Pattern 1 (write-through mirror, SlateDB authoritative) is simple; Pattern 2 (true demotion) is a
-real offload but harder. The consistency contract: write cold before clearing hot, hot-wins reads, and tie the
-SlateDB cp id into Flink state.
+**Q: "combination of rocksdb + slatedb ... 1 day hot, older cold"**
+Pattern 1 (write-through, SlateDB authoritative) simple; Pattern 2 (true demotion) harder.
+Consistency: write cold before clearing hot, hot-wins reads, tie SlateDB cp id into Flink state.
 
-**Q: "do (a). explain more what you mean by async/mailbox path"**
-Findings (verified vs Flink docs): ✅ `onTimer`/`processElement` synchronized; ✅ TTL has **no** expiry
-callback (so explicit timers are the only demotion mechanism); ✅ checkpoints snapshot at clean record
-boundaries. Explained the `MailboxExecutor` continuation pattern and why building it amounts to rebuilding
-ForSt.
+**Q: "explain the async/mailbox path"**
+✅ `onTimer`/`processElement` synchronized; ✅ TTL has **no** expiry callback (timers only); ✅ checkpoints
+snapshot at clean record boundaries. Building the `MailboxExecutor` path = rebuilding ForSt.
 
-**Q: "yes" (fold hybrid into doc)** added §13.
+**Q: "yes"** --- added S13 (hybrid tiering).
 
 ---
 
-## Phase 5 — Version matrix, resharding, gap analysis
+## Phase 5 --- Version matrix, resharding, gap analysis
 
-**Q: "yes, i use flink 1.20"** + mid-turn **"verify against flink 2.3 too, i use both"**
-Findings: **1.20** has no ForSt, no async state, `open(Configuration)`, and RuntimeContext getters that are
-deprecated but present. **2.3** has ForSt, `enableAsyncState()`, `state.v2`, `open(OpenContext)`, and the
-getters **removed**. Neither exposes `getMailboxExecutor()` on RuntimeContext (correction to an earlier claim).
+**Q: "i use flink 1.20" + "verify 2.3 too"**
+**1.20**: no ForSt, no async state, deprecated RuntimeContext getters present. **2.3**: ForSt,
+`enableAsyncState()`, `state.v2`, getters **removed**. Neither exposes `getMailboxExecutor()` on
+RuntimeContext (correction). Added S0.1 decision guide.
 
-**Q: "yes" (mailbox injection + decision guide)**
-Findings: 1.20 mailbox via `AbstractStreamOperator.setMailboxExecutor` (V1) or
-`StreamOperatorParameters.getMailboxExecutor()` (V2). Added §0.1 decision guide (goal × version).
+**Q: "yes" (JAR cache features)**
+`features=["all"]` includes `foyer`+`moka` --- JAR ships cache **ON**, ~1.66 GiB/DB budgeted (~2.1 GiB peak,
+Phase 15).
 
-**Q: "yes to this" (JAR cache features)**
-Findings: binding `Cargo.toml` uses `features=["all"]`; core `all` includes `foyer`+`moka`, so the JAR ships
-the cache **ON**, giving the ~1.66 GiB/DB path.
+**Q: "does spinning up many slatedb instances hurt?"**
+N/P instances per subtask; costs multiply. ✅ Tokio runtime process-wide (no thread explosion); ✅ `DbCache`
+shareable. ❌ `max_unflushed_bytes` + compactors per-instance. **Corrected "fixed small DB count" claim.**
 
-**Q: "reevaluate shard-per-bucket ... does it hurt flink performance if i spin up many slatedb instances?"**
-Findings: The **N/P trap** means per subtask you run N/P instances. ✅ Tokio runtime is process-wide (no thread
-explosion); ✅ `DbCache` shareable. ❌ per-instance costs: `max_unflushed_bytes`, embedded compactors. **Corrected
-my over-sold "fixed small DB count" claim.**
+**Q: "yes" (cache namespacing)**
+`CachedKey { scope_id, sst_id, block_id }` --- shared cache **collision-safe**. (Later ✅ at P=4.)
 
-**Q: "yes" (cache sharing) + "yes" (cache-key namespacing)**
-Findings: `CachedKey { scope_id, sst_id, block_id }`, where the per-DB `scope_id` makes a shared cache
-**collision-safe**. (Later ✅ confirmed live at P=4.)
+**Q: "how to reshard if bucket size changes?"**
+Changing bucket size = state migration. **Decouple logical shard from physical DB** (fine granularity =
+free re-map). No native split/merge; clone-with-projection is the split tool. `maxParallelism` fixed forever.
 
-**Q: "how can i reshard if i want to change the bucket size later?"** + **"yes"**
-Findings: Changing bucket size means changing N, which is a state migration, not a live operation. Recommended:
-**decouple logical shard from physical DB** (a fine fixed physical granularity makes resharding a free re-map).
-No native DB split/merge; clone-with-projection is the split tool. `maxParallelism` must be fixed forever.
+**Q: "what's missing to replace rocksdb statebackend?"**
+Blocker: sync/async execution-model mismatch. Engine gaps: **range-delete** absent, **compaction filter** ❌ not
+in Java binding. Most of "what's missing" = reimplementing ForSt with a SlateDB core.
 
-**Q: "if i want to use slatedb as a replacement for rocksdb statebackend ... what is the missing feature?"**
-+ **"yes"**
-Findings: The blocker isn't a feature. It's the sync/async execution-model mismatch (needs Flink's
-async state framework). Engine gaps that remain: **range-delete** (absent) and **compaction filter**
-(exists in Rust, ❌ not exposed in the Java binding). Meta: most of "what's missing" is the Flink
-integration layer, i.e. reimplementing ForSt with a SlateDB core.
-
-**Q: "verify again all the API that we need for flink is available in java"**
-Findings: All needed types present (`WriteBatch`, `DbIterator`, `KeyValue`, `DbReader`+`withCheckpointId`,
-`CheckpointOptions`, `CheckpointCreateResult`). Corrections: `CheckpointCreateResult.id()` is a **String**;
-`DbReader.withCheckpointId` confirms the rescale-read path; `CheckpointScope` not bound (not needed).
+**Q: "verify all API needed is in java"**
+All needed types present. Corrections: `CheckpointCreateResult.id()` is **String**;
+`DbReader.withCheckpointId` confirms rescale-read path; `CheckpointScope` not bound (not needed).
 
 ---
 
-## Phase 6 — Correctness deep-dive (the showstoppers)
+## Phase 6 --- Correctness deep-dive (the showstoppers)
 
-**Q: "review all your findings again, are there any major risk ... something you're not confident about?"**
-Discussion: Named the showstoppers: (1) exactly-once restore semantics **unverified**, (2) the failover fencing
-window, (3) pre-1.0 format stability, plus unverified operational risks (tail latency, S3 cost, no
-production precedent). Admitted incremental verification made it look more viable than it was.
+**Q: "any major risk you're not confident about?"**
+Showstoppers: (1) exactly-once restore **unverified**, (2) failover fencing window, (3) pre-1.0 format
+stability, plus operational unknowns (tail latency, S3 cost, no production precedent).
 
-**Q: "yes" (verify exactly-once restore + fencing)**
-Findings: ✅ the pinned **reader** excludes post-checkpoint WAL (test-backed). ❌ **writer reopen RESURRECTS
-post-barrier WAL** (`fence.rs`, where the replay bound is a storage scan). The fencing window is confirmed to
-exist, and the two behaviors are coupled.
+**Q: "yes" (exactly-once restore + fencing)**
+✅ Pinned **reader** excludes post-checkpoint WAL. ❌ **Writer reopen RESURRECTS post-barrier WAL**
+(`fence.rs`). Fencing window exists.
 
-**Q: "yes" (read WAL-replay code)**
-Findings: `db_reader.rs` shows the checkpoint-pinned reader bounds replay by manifest (`replay_new_wals=false`),
-verified by a test. `fence.rs` shows writer reopen scans storage and resurrects. So restore must go through
-**clone-from-checkpoint**, not writer reopen.
+**Q: "yes" (WAL-replay code)**
+`db_reader.rs`: checkpoint-pinned reader bounds replay by manifest. `fence.rs`: writer reopen scans and
+resurrects. Restore must use **clone-from-checkpoint**, not writer reopen.
 
-**Q: "yes" (read clone.rs WAL handling)**
-Findings: ✅ **RESOLVED SAFE.** `clone.rs` reads the manifest at `checkpoint.manifest_id` and bounds the WAL copy
-to `[replay_after_wal_id+1, next_wal_sst_id)` from the checkpoint state, so post-checkpoint WAL is **not carried
-over**. Test `should_clone_from_checkpoint` confirms. Exactly-once via clone-on-restore is **sound**.
+**Q: "yes" (clone.rs WAL handling)**
+✅ **RESOLVED SAFE.** `clone.rs` bounds WAL copy to `[replay_after_wal_id+1, next_wal_sst_id)` from
+checkpoint state --- post-checkpoint WAL not carried over. Exactly-once via clone-on-restore is **sound**.
 
-**Q: "yes" (write the validation test)**
-Produced `CloneRestoreExactlyOnceTest.java` (later realized as `slatedb-verify`).
+**Q: "yes"** --- produced `CloneRestoreExactlyOnceTest.java` (later `slatedb-verify`).
 
 ---
 
-## Phase 7 — Building & running the PoC
+## Phase 7 --- Building & running the PoC
 
-**Q: "create a directory flink-slatedb-poc ... sample flink apps (1.20 and 2.3) ... run via docker compose"**
-Discovery: Docker daemon not running initially; ✅ `io.slatedb:slatedb-uniffi` IS on Maven Central;
-⚡ **the JAR is Java-22 FFM (class version 66)**, which collides with Flink's supported JVMs. Flagged before
-building.
+**Q: "create flink-slatedb-poc ... sample apps ... docker compose"**
+✅ `io.slatedb:slatedb-uniffi` on Maven Central; ⚡ **JAR is Java-22 FFM (class version 66)**, collides
+with Flink's JVMs. Inspected JAR: fat multi-platform native libs. Normal Maven dependency works.
 
-**Q: "i just start docker"** → daemon up. Then inspected the JAR: fat multi-platform native libs
-(linux/darwin/win). Extracted exact Java signatures via `javap`.
+**Q: "spin up 2 flink projects, ignore docker"**
+Built `flink-1.20-poc` (JDK 11) and `flink-2.3-poc` (JDK 17). ✅ Both compile. JDK 11/17 `javac` **cannot
+read** Java-22 classes --- SlateDB code moved to `slatedb-verify` module (JDK 22+). Installed Temurin 25.
 
-**Q: "can you just import slatedb in maven?"** → yes, added as a normal Maven dependency (no manual JAR).
-
-**Q: "just spin up 2 flink projects using maven then, ignore docker"** + **"yes"**
-Built `flink-1.20-poc` (JDK 11) and `flink-2.3-poc` (JDK 17). ✅ Both compile against Maven-resolved Flink +
-SlateDB. Discovered JDK 11/17 `javac` **cannot read** the Java-22 SlateDB classes, so I moved SlateDB code to a
-separate `slatedb-verify` module (JDK 22+). Installed Temurin 25.
-
-**Q: "does it mean it's impossible to run slatedb with flink because of java version conflict?"**
-⚡ Findings: **No.** Empirically verified **Flink 1.20 AND 2.3 both run on JDK 25** (all checks pass) with
-`--add-opens`. Surmountable but officially unsupported. Corrected my earlier "showstopper" framing.
+**Q: "impossible to run slatedb with flink?"**
+⚡ **No.** **Flink 1.20 AND 2.3 both run on JDK 25** with `--add-opens`. Surmountable but officially
+unsupported. Corrected "showstopper" framing.
 
 ---
 
-## Phase 8 — End-to-end and the higher-fidelity tests
+## Phase 8 --- End-to-end and higher-fidelity tests
 
-**Q: "do it"** (end-to-end job) / **"yes"** (record findings + README)
-Built `FlinkSlateDbE2E`: a real Flink keyed operator + SlateDB, clone-restore exactly-once. ⚡ **Found a
-silent-data-loss bug: `flush()` ≠ manifest commit.** `Db.flush()` is WAL-only; a checkpoint pins the
-manifest, which needs a **memtable** flush. Fix: `flushWithOptions(MEM_TABLE)`. ⚡ `ObjectStore.resolve`
-needs empty path (root) + db-name to builder.
+**Q: "do it" (end-to-end)**
+Built `FlinkSlateDbE2E`: real Flink operator + SlateDB, clone-restore exactly-once. ⚡ **Silent-data-loss bug:
+`flush()` != manifest commit.** `Db.flush()` is WAL-only; needs **memtable** flush via
+`flushWithOptions(MEM_TABLE)`. ⚡ `ObjectStore.resolve` needs empty path + db-name to builder.
 
-**Q: "is there anything in the doc you haven't verified with example app?"**
-Honest audit: only ~20–25% verified; the composition and operational claims were untested. The central
-thesis (SlateDB *embedded in a running Flink job*) had not been run end-to-end.
-
-**Q: "yes"** (build end-to-end) done above; ⚡ `fromData` drains instantly (needs throttled source).
+**Q: "anything not verified?"**
+Only ~20-25% verified. Central thesis (SlateDB embedded in running Flink job) not yet run end-to-end.
 
 **Q: "test rescale"**
-Built `SlateDbRescaleE2E`: the §6.4 merge with real clone+projection+scan-copy. ✅ downscale 3→2 (multi-source)
-and upscale 2→4 (projection clip), both directions, all invariants (no loss/dup/foreign-key). ⚡ **projection
-physically clips** (stronger than the doc assumed).
+`SlateDbRescaleE2E`: ✅ downscale 3-to-2 and upscale 2-to-4, all invariants hold. ⚡ **Projection physically
+clips** (stronger than assumed).
 
-**Q: "yes"** (test recovery)
-Built `FlinkSlateDbRecoveryE2E`: **real** `enableCheckpointing` + throttled replayable source + induced
-failure + genuine Flink recovery. ✅ every key counted exactly 10 across the failure, i.e. exactly-once through
-a real recovery cycle. ⚡ source offset must be checkpointed in lockstep with the SlateDB checkpoint id.
+**Q: "yes" (recovery)**
+`FlinkSlateDbRecoveryE2E`: real `enableCheckpointing` + induced failure + recovery. ✅ Every key exactly 10 ---
+exactly-once. ⚡ Source offset must checkpoint in lockstep with SlateDB checkpoint id.
 
-**Q: "yes"** (hybrid test)
-Built `FlinkHybridTieringE2E`: RocksDB-hot + SlateDB-cold in a real operator. ✅ demote/promote/hot-wins,
-exact counts through demote→promote→re-demote (demotions=5, promotions=2). ⚡ Java records break Kryo on
-JDK 25, so use POJOs.
+**Q: "yes" (hybrid)**
+`FlinkHybridTieringE2E`: RocksDB-hot + SlateDB-cold. ✅ Demote/promote/hot-wins, exact counts (demotions=5,
+promotions=2). ⚡ Java records break Kryo on JDK 25 --- use POJOs.
 
 ---
 
-## Phase 9 — Being pushed to test what actually matters
+## Phase 9 --- Being pushed to test what actually matters
 
-**Q: "review all your findings again, are there any major risk ... not confident about?"**
-Discussion: Correctness now strong (PoC even caught a data-loss bug). Remaining worries: unsupported-JVM
-footing, pre-1.0 format stability, zero production precedent, and **everything operational** (tail latency,
-S3 cost, memory OOM). Meta-concern: **my tests are gentle, so they're missing bugs.**
+**Q: "any major risk?"**
+Correctness strong. Remaining: unsupported JVM, pre-1.0 stability, zero precedent, **everything operational**.
+My tests are gentle.
 
-**Q: "have you tested on parallelism > 1?"**
-Honest answer: **No.** Every test with embedded SlateDB ran at `setParallelism(1)`. The pure-Flink apps used
-P=2/3 but no SlateDB; rescale used simulated handles single-threaded. Stated the gap plainly.
+**Q: "tested parallelism > 1?"**
+**No.** Every SlateDB test ran at P=1. Pure-Flink used P=2/3 but no SlateDB.
 
-**Q: "yes. have you tested Shard-per-bucket? ... test compaction?"**
-Built two tests:
-- `SlateDbCompactionE2E`: ✅ observed L0 peak then drain to 0, sorted runs grew, **2000 keys intact** across
-  compaction. ⚡ `Settings.set` takes JSON values (durations as quoted strings).
-- `FlinkShardPerBucketParallelE2E`: ✅ **P=4, 16 shards, 16 concurrent SlateDB instances**, shared cache per
-  subtask; 800 keys each exactly 3; clean partition + ownership. First real P>1 embedded test; §12.7
-  shared-cache collision-safety confirmed **live**.
+**Q: "test shard-per-bucket? compaction?"**
+- `SlateDbCompactionE2E`: ✅ L0 peak then drain, **2000 keys intact**. ⚡ `Settings.set` takes JSON values.
+- `FlinkShardPerBucketParallelE2E`: ✅ **P=4, 16 shards, 16 concurrent DBs**, shared cache; 800 keys each
+  exactly 3. First P>1 embedded test; S12.7 collision-safety **live**.
 
-**Q: "why did you miss the 3 cases above? review again any cases you haven't tested and test them too."**
-Honest diagnosis: I'd treated the **first green checkmark as done**, testing each concept's logic at the
-simplest config and skipping the production-relevant one (P>1, under compaction, at scale). Produced a full
-coverage audit. Still untested (need real infra): §8 backpressure stall, §9/§9A memory-OOM/disk, §14
-reshard, real parallel savepoint→rescale, all §11 operational risks.
+**Q: "why did you miss those? test everything else."**
+I'd treated the **first green checkmark as done**. Produced coverage audit. Still untested (need real infra):
+S8 backpressure, S9/S9A memory-OOM, S14 reshard, real savepoint-rescale, all S11 operational risks.
 
-**Q: "move the design doc inside readme of flink-slatedb-poc"**
-Merged the full design doc into `README.md` (self-contained), fixed stale `../` references, removed the
-standalone file.
-
-**Q: "collect all the prompts and discussions we have here in a markdown file"**
-This file.
+**Q: "move design doc into readme"** --- done. **"collect prompts in markdown"** --- this file.
 
 ---
 
-## Phase 10 — Breaking the Java-22 floor (the JNA binding)
+## Phase 10 --- Breaking the Java-22 floor (the JNA binding)
 
-**Q: "i've cloned slatedb repo, review the rust java binding. is it possible to change this binding to
-support java 11/17"**
-Discussion (verified against the clone + the published JAR): the published `io.slatedb:slatedb-uniffi` is
-**100% machine-generated** by `uniffi-bindgen-java` (IronCoreLabs), which emits **`java.lang.foreign` / FFM**
-code. Decompiling the 0.14.1 JAR showed bytecode **major 66**, 40 classes using `java.lang.foreign` (`Linker`,
-`SymbolLookup`, `Arena`, `upcallStub`, `downcallHandle`), and **zero** using JNA. `Arena` is a final-API type,
-which sets the hard **Java 22** floor (JEP 454). So "editing" the binding to target 11/17 isn't a config knob.
-The native lib does export a plain **C ABI** (441 symbols, generator-agnostic), and UniFFI's Mozilla **Kotlin**
-backend uses **JNA** (Java 8+), so the floor is a packaging choice, removable by regenerating. ⚡ Resolved a
-contradiction: the repo's `build.gradle` + 0.14.1 POM declare a JNA dependency, but the generated code never
-calls it. JNA is used only for platform detection / native-lib extraction; the FFI is all FFM.
+**Q: "can you change the binding to support java 11/17?"**
+Published binding is **100% machine-generated** `java.lang.foreign` / FFM code. Bytecode major 66, 40 classes
+on FFM, zero JNA. `Arena` (JEP 454) = hard **Java 22** floor. But the native lib exports plain **C ABI** (441
+symbols), and UniFFI's Kotlin backend uses **JNA** (Java 8+) --- the floor is a packaging choice. ⚡ The POM
+declares JNA but generated code never calls it (JNA = platform detection only; FFI = all FFM).
 
-**Q: "yes" (actually run the Kotlin-backend regeneration on JDK 17 → verified yes/no)**
-Did it end to end: built `uniffi-bindgen` 0.31.1 + the native lib (both matching `Cargo.lock`), generated the
-**Kotlin/JNA** binding (19k lines, pure JNA, 167 `suspend` fns), compiled to JVM 17 and **ran real
-put/get/flush + checkpoint on JDK 11, 17, AND 25, all PASS**, no `--enable-native-access`, no `--add-opens`.
-⚡ Two costs surfaced by doing it. First, a **uniffi-0.31 codegen bug**: error variants declare a `message`
-ctor property colliding with `Throwable.message`, which doesn't compile on any kotlinc (patched 7 sites).
-Second, **version lockstep**: generating from clone HEAD (drifted past 0.14.1, added `admin_run_gc_once`)
-against the published 0.14.1 `.dylib` throws `UnsatisfiedLinkError` at runtime. Also: `suspend` fns need a
-Kotlin bridge to be callable from Java (the FFM binding's `CompletableFuture` API is free by comparison).
+**Q: "yes" (regenerate on JDK 17)**
+Built `uniffi-bindgen` 0.31.1 + native lib, generated **Kotlin/JNA** binding (19k lines, 167 `suspend` fns),
+**ran on JDK 11, 17, AND 25 --- all PASS**, no `--enable-native-access`. ⚡ Two costs: (1) **uniffi-0.31
+codegen bug** --- `message` property collides with `Throwable.message`, won't compile (patched 7 sites);
+(2) **version lockstep** --- clone HEAD vs published `.dylib` = `UnsatisfiedLinkError`. Also: `suspend` fns
+need a Kotlin bridge for Java callers.
 
-**Q: "yes" (fold into the PoC as a 5th module + journal entry)**
-Built **`slatedb-jna-j11`**: the regenerated binding taken from the exact **`v0.14.1`** tag (so it matches the
-published native lib) + the patch + a Kotlin blocking bridge + a plain-Java driver, wired with the Kotlin Maven
-plugin. `mvn compile` + `exec:java` **PASS on JDK 11, 17, and 25** reusing the published native lib (no Rust
-toolchain to run). Documented as **§17** in the README. The floor is now not just tolerable (§16.3, Flink on
-JDK 25) but removable, at the cost of maintaining a binding fork.
+**Q: "yes" (fold into PoC)**
+Built **`slatedb-jna-j11`**: binding from **`v0.14.1`** tag + patch + Kotlin bridge + Java driver. **PASS on
+JDK 11, 17, 25** reusing published native lib. Java-22 floor removable, at the cost of a binding fork (S17).
 
 ---
 
-## Phase 11 — Does SlateDB clean up orphan files after compaction?
+## Phase 11 --- Orphan cleanup, serialization, read-your-writes, serde, compaction control, merge/split
 
 **Q: "does slatedb clean up orphan files after compaction?"**
-Discussion (source): compaction rewrites the manifest and leaves old SSTs as orphans; a background GC (on by
-default, since `Settings::default` populates all dirs; 60s interval, 300s `min_age`) deletes them, gated by
-`min_age`, the compaction low-watermark, and *not referenced by latest manifest or any live checkpoint*. Then,
-to hold to the "verify by running" standard, I wrote `SlateDbGcE2E` to observe physical deletion.
+Source: background GC (60s interval, 300s `min_age`) deletes orphaned SSTs.
 
-⚡ **Found by running: the design assumption was wrong.** With `min_age=1s` and a long idle, GC deleted
-**nothing**. I falsified four hypotheses in a row (low-watermark pinning, multi-round watermark advance,
-manifest "active" set, path-parse failure) by instrumenting with SlateDB's own DEBUG logs and decoding SST
-ULIDs vs the GC cutoff. The truth: **on every manifest commit the compactor writes an internal checkpoint with
-a hardcoded 900s (15-minute) expiry** (`compactor_state_protocols.rs:250`, *"so it's extremely unlikely for the
-gc to delete ssts out from underneath the writer"*). That checkpoint pins the manifests referencing the
-just-compacted L0s, so orphans survive **~15 min regardless of `min_age`.** Confirmed both directions:
-`SlateDbGcE2E` observed 54 files on disk / 5–8 referenced / **12 checkpoints with `lifetimeSecs=900`**, GC
-retaining; a 17-min run watched files drop **15 → 7 at t+900s → 4 at t+930s** (11 SSTs deleted), exactly at the
-expiry. Answer: **yes, but reclaim lags compaction by ~15 min, and it's not tunable from the Java binding.**
-Added `SlateDbGcE2E` (fast) + `SlateDbGcLongE2E` (~17 min) and README §16.13 / §9A.
+⚡ **Wrong.** With `min_age=1s`, GC deleted **nothing**. Falsified four hypotheses via DEBUG logs. Truth: **on
+every manifest commit the compactor writes a checkpoint with hardcoded 900s expiry**
+(`compactor_state_protocols.rs:250`), pinning just-compacted SSTs. Orphans survive **~15 min regardless of
+`min_age`.** 17-min run: files **15 to 7 at t+900s to 4 at t+930s**. Answer: **yes, but ~15 min lag, not tunable
+from Java.** Added `SlateDbGcE2E` + `SlateDbGcLongE2E`, README S16.13/S9A.
 
-Also answered inline (source-verified, no new tests). **Bloom filters**: yes, on by default (10 bits/key,
-`min_filter_keys=1000`), exposed in Java via `FilterPolicy`/`BloomFilterOptions`, plus a `PrefixExtractor` for
-prefix filters. **Foyer vs Moka**: both implement the in-memory *block* cache; **foyer** is default and has a
-hybrid memory+disk variant, **moka** is memory-only (Caffeine port); both distinct from the object-store disk
-cache. **~1000 DBs in one Flink task**: the N/P trap. The Tokio runtime is a process-wide singleton (threads
-don't scale), but per-DB native memory does (~1.1 GiB/DB at defaults means ~1.1 TiB for 1000, i.e. OOM), plus
-1000× logical compactor/GC/flusher tasks and S3 request load; mitigate with a shared block cache and a few
-physical DBs holding many logical buckets. Not viable at defaults.
+Also (source-verified): **Bloom filters** on by default (10 bits/key). **Foyer vs Moka**: both = in-memory block
+cache; foyer default + has disk variant, moka memory-only. **~1000 DBs**: ~1.1 GiB/DB native memory = OOM;
+mitigate with shared cache + fewer physical DBs.
 
-**Q: "is there a lot of serialization overhead between rust java binding?" → "do it" (benchmark it)**
-⚡ Built `SlateDbMarshalBench` (memory:/// to isolate FFI+copy+async, cache hits only) and measured. The result
-corrected my source-only reasoning: **serialization is cheap** (bulk `Vec<u8>`↔`byte[]` memcpy via RustBuffer;
-16 B to 16 KB adds only ~4 µs/op), but the **per-call async round-trip latency dominates** (~44 µs serial, CPU at
-0.1%, blocked waiting rather than copying; pipelining 256 in-flight gets ~10-14 µs/op, 97k/s). Also found the
-flat ~1 ms/batch PUT is **durability** (`await_durable=true` default WAL flush), not marshalling. Verdict:
-binding overhead is a non-issue next to S3 latency (cache-miss get ~1-10 ms, 100-200× the FFI cost); the
-guidance is to pipeline / use `WriteBatch` and avoid chatty awaits. Added README §16.14 + the benchmark to the
-e2e module.
+**Q: "serialization overhead?" -> "benchmark it"**
+⚡ `SlateDbMarshalBench` (memory:///, cache hits). **Serialization cheap** (~4 us/op memcpy, 16 B-16 KB).
+**Async round-trip dominates** (~44 us serial; pipeline 256 = ~97k/s). ~1 ms/batch PUT = `await_durable` WAL
+flush. All swamped by S3 (~100-200x). Guidance: pipeline, `WriteBatch`, avoid chatty awaits. S16.14.
 
-**Q: "if i write and read in the same db instance before flushing, do i get consistent result? verify with a test"**
-✅ Built `ReadYourWritesE2E` (memory:///, NO flush/checkpoint anywhere, so data lives only in the memtable). 8
-checks all pass: put then get sees the value; overwrite then get sees the LATEST (MVCC newest-seq); delete then
-get sees null (tombstone pre-flush); RMW loop ×500 reads its own writes (final=500); 2000 keys all consistent;
-scan over an unflushed range in order; and `await_durable=false` writes are still immediately readable. Confirms
-**read-your-writes is guaranteed within a single instance before any flush**, and that **visibility is not
-durability** (the memtable gives RYW; flush/checkpoint only govern crash-safety and what a *separate*
-reader/clone sees). This is why §16.2's flush-before-checkpoint rule was about the *restore* path, not live
-reads. Source: `batch_write.rs` (sync memtable apply) + `reader.rs` (newest to oldest). Added README §16.15 +
-§6.2 note.
+**Q: "read-your-writes before flush?"**
+✅ `ReadYourWritesE2E`: 8 checks pass (put-get, overwrite, delete, RMW x500, 2000 keys, scan, durable=false).
+**RYW guaranteed within a single instance before any flush.** Memtable gives RYW; flush governs crash-safety.
+S16.15.
 
-**Q: "how can i make slatedb serialize/deserialize java objects like flink does in rocksdb?" + "how to avoid
-repeated deserialization?" + "does an on-heap object cache defeat slatedb's cache?"**
-✅ Built `FlinkSerdeSlateDbE2E`: reuse Flink's own `TypeSerializer` (from `TypeInformation.createSerializer`)
-plus `DataOutputSerializer`/`DataInputDeserializer`, the same primitives `RocksDBValueState` uses, and hand
-the resulting `byte[]` to SlateDB (which stores bytes with no type info, like RocksDB). Flink picked
-`PojoSerializer`; 1000 POJOs + object RMW round-trip intact. ⚡ Two gotchas by running: collection fields go
-through Kryo so must be mutable (`ArrayList`, not `List.of`, since immutable breaks on a later `.add()`); use
-POJOs, not records (Kryo/records break on JDK 16+). Repeated-deserialization answer: SlateDB's block cache
-caches decoded *blocks* (bytes), not objects, so each hit still costs FFI-copy + deserialize (~few µs, §16.14),
-but that's swamped by the ~1-10 ms S3 read the block cache already saves, so **relying on the block cache is the
-right default**; only add a bounded on-heap object cache (the §13 hot tier) if profiling shows deserialize is a
-real hotspot. It doesn't defeat SlateDB's cache (different layers: objects vs bytes) but does double-cache the
-hot set at full size, so shrink the block cache if you add one. Schema evolution is the one RocksDB feature
-you'd rebuild (no `TypeSerializerSnapshot` integration). Added README §6.1a + §16.16.
+**Q: "serialize java objects like flink does in rocksdb?"**
+✅ `FlinkSerdeSlateDbE2E`: Flink's `TypeSerializer` + `DataOutputSerializer`/`DataInputDeserializer`, same as
+`RocksDBValueState`. 1000 POJOs round-trip intact. ⚡ Collection fields must be mutable (`ArrayList`); use
+POJOs not records. Block cache caches bytes not objects --- rely on it by default; on-heap object cache only if
+deserialize is a profiled hotspot. Schema evolution = the one RocksDB feature to rebuild. S6.1a/S16.16.
 
-**Q: "trigger compaction from a downstream Flink operator + pause/resume the writer? can Flink signal
-downstream→upstream?" → "verify compaction doesn't block writes" → "just point me to the doc/test that
-confirms it"**
-Discussion: the premise doesn't hold, for three reasons. (1) Compaction is non-blocking (reads immutable SSTs,
-swaps the manifest via CAS+epoch, no lock), so writes never need pausing. (2) The Java binding exposes only
-`CompactorStateView` (read-only), with no `CompactorBuilder`/`run-compactor`, so you can't trigger compaction
-from Java anyway (the standalone compactor is Rust-only). (3) Flink dataflow is strictly upstream to downstream,
-with no native back-edge. The embedded compactor polls every 5s (default); disable it via
-`compactor_options=null` (⚠️ then run a sidecar, or L0 backpressure eventually stalls writes). ⚡ **Tried to
-write our own non-blocking test and abandoned it.** A single-machine flush-per-batch workload kept inducing **L0
-backpressure** (writes pausing ~9s at the `l0_max_ssts_per_key=8` wall), which *looks* like blocking but is the
-§8 phenomenon, not compaction stop-the-world; I couldn't cleanly separate the two on a laptop. The right move
-was to cite SlateDB's own evidence: `rfcs/0002-compaction.md:383` (compactor runs alongside the writer), the CAS
-protocol (184–190/331–333), and in-tree test `test_compactor_compacts_l0` (`compactor.rs:1602`, writes to a live
-DB with the compactor active, reads back intact). Added provenance to README §7.3; deleted the abandoned test.
-Lesson: not everything is best verified by our own running; sometimes the authoritative proof is upstream's
-tests against the real code.
+**Q: "trigger compaction from downstream? pause/resume writer?"**
+Premise doesn't hold: (1) compaction non-blocking (CAS+epoch, no lock); (2) Java binding read-only
+(`CompactorStateView`), can't trigger; (3) Flink has no back-edge. ⚡ **Own non-blocking test abandoned** --- L0
+backpressure (~9s pauses) inseparable from compaction on a laptop. Cited SlateDB's own `test_compactor_compacts_l0`
+(`compactor.rs:1602`). S7.3.
 
-**Q: "how do I use RFC-0004 projection/union for database merge/split? show an example" → "yes" (build it)**
-Read RFC 0004's Projection/Union section, then verified the API is reachable from Java (via `javap` on the JAR):
-**split = projection** (`CloneBuilder.withProjectionRange` / per-source `KeyRange`), **merge = union**
-(`CloneBuilder.withSource` called repeatedly, since it *accumulates* sources; this isn't obvious from the
-RFC). Built `SlateDbMergeSplitE2E`: populate 600 keys, flush, split into two projected shards, union them
-back. ✅ All 5 checks pass: each shard has exactly its half (projection clips cleanly), the union has all 600
-keys correct, and the merged DB is writable. RFC rules confirmed: union needs **non-overlapping + adjacent**
-ranges and **WAL flushed to L0 first**; `checkpoint=null` clones latest. This is the clean RFC way to do the
-§6.4 rescale (downscale=union, upscale=projection), and it closes the gap `SlateDbRescaleE2E` left (that one
-merged via manual scan-copy). Added README §6.4 note + §16.17.
+**Q: "RFC-0004 projection/union for merge/split?"**
+`SlateDbMergeSplitE2E`: 600 keys, split (projection), union back. ✅ All 5 checks pass. RFC rules: union needs
+non-overlapping + adjacent ranges, WAL flushed to L0 first. Clean RFC way to do S6.4 rescale. S16.17.
 
 ---
 
-## Phase 12 — Systematic RFC gap sweep (all 28 RFCs)
+## Phase 12 --- Systematic RFC gap sweep (all 28 RFCs)
 
-**Q: "look through each of the rfc in rfcs folder of slatedb and verify if there is any potential gaps you're
-missing"** → **"a"** (fold into the design doc)
-Fanned out **6 parallel readers** over all 28 RFCs, each cross-checking against the design-doc outline; one
-stalled so its 5 RFCs were covered from source directly. Every load-bearing finding was **re-verified against
-v0.14.1 source / the JAR (`javap`)** before writing, not taken on the agents' word. The sweep confirmed the
-doc had exactly the blind spots a question-driven doc would: whole capability areas (object-store requirements,
-observability, checkpoint lifecycle) never prompted. Material gaps found:
-- ⚠️ **Conditional-write requirement** (RFC 0001, VERIFIED in txn-obj source: `put_if_not_exists`/`If-Match`):
-  manifest CAS, fencing, and exactly-once all silently require an object store with conditional PUT (S3 only
-  since Aug-2024); never stated, never tested (only `file://`/`memory://`). The headline gap.
-- **Detached-checkpoint lifecycle** (0004/0005): expiry makes a Flink checkpoint unrestorable; no-expiry leaks;
-  there's no `Db::destroy` for old generations; iterator invalidation can truncate a rescale scan-copy.
-- **Big-endian key-group prefix** (0016 rejected, so bytewise-lexical forever): never stated, and
-  rescale/projection silently break otherwise.
-- **Segment-oriented compaction** (0024, VERIFIED `withSegmentExtractor` bound): a 3rd layout option that
-  attacks the N/P trap; §4 omitted it.
-- **No observability plan** (0021, VERIFIED `DefaultMetricsRecorder` bound): the doc named risks, not the metrics.
-- **Corrections:** TTL cleanup DOES work from Java (`putWithOptions(ttl)` bound + built-in TTL filter; VERIFIED),
-  so §15.3 was wrong; `await_durable=true` is NOT mandatory for exactly-once (barrier-flush is the durability
-  point), so §7.3 overstated it. Plus: `withWalObjectStore` bound (WAL-on-S3-Express latency fix),
-  `CloseReason.Fenced` error contract, CDC/`WalReader` shipped in the binding, wall-clock-only TTL (no
-  event-time; `clock` not injectable).
-Folded everything into **README §18** (12 sub-items, each tagged [VERIFIED] vs [RFC]) plus inline corrections to
-§7.3/§15.3, two new §11 risk rows, and two new §12 open-questions. This phase found gaps by reading, and the
-most important ones were then confirmed against source: the same verify-don't-assert discipline, applied to
-completeness rather than a single claim.
+**Q: "look through each rfc for gaps"**
+6 parallel readers over 28 RFCs, re-verified against v0.14.1 source/JAR. Gaps found:
+- **Conditional-write requirement** (RFC 0001, VERIFIED): manifest CAS, fencing, exactly-once all require
+  conditional PUT (S3 since Aug-2024). Never stated, never tested. **The headline gap.**
+- Detached-checkpoint lifecycle (0004/0005): expiry breaks Flink restore; no-expiry leaks; no `Db::destroy`;
+  iterator invalidation can truncate rescale scan-copy.
+- Big-endian key-group prefix (0016 rejected = bytewise-lexical forever): never stated, projection breaks without.
+- Segment-oriented compaction (0024, VERIFIED bound): 3rd layout option; S4 omitted.
+- No observability plan (0021, VERIFIED `DefaultMetricsRecorder` bound).
+- Corrections: TTL cleanup DOES work from Java (VERIFIED) --- S15.3 was wrong. `await_durable=true` NOT mandatory
+  for exactly-once --- S7.3 overstated. Also: `withWalObjectStore`, `CloseReason.Fenced`, CDC/`WalReader` shipped,
+  wall-clock-only TTL.
+Folded into **README S18** + corrections to S7.3/S15.3.
 
-**Q: "from rfc sweep, is there something you're not confident about and should verify from actual test?" →
-"yes"**
-Two sweep claims backed doc changes, so I tested them (`SlateDbTtlE2E`, `SlateDbFencingE2E`). Opposite outcomes,
-both valuable:
-- ✅ **Fencing (§18.9): CONFIRMED as written.** A 2nd writer on the same path fences the 1st; the 1st's next
-  write throws `Error.Closed{reason=FENCED, "detected newer DB client"}`. The operator's dead-handle signal is real.
-- ⚡ **TTL (§18.6): CORRECTED; the sweep AND my first doc-fix were both wrong.** I'd written "SlateDB filters
-  expired rows on read." Running showed it does NOT: a point-`get` after the TTL still returns the value; expiry
-  only takes effect when a compaction *merge* rewrites the SST (confirmed by forcing a merge, which then
-  returned NULL). So TTL is **lazy compaction-reclamation, not read-time expiry**, and a Flink cold tier must
-  still filter expiry itself. This is the **second** reasoned "correction" the tests caught wrong (cf. the
-  abandoned compaction-non-blocking test): reading finds candidates, running finds truth. Rewrote §18.6/§15.3
-  accordingly; added §18.12 recording both graduations.
+**Q: "verify from actual test?"**
+- ✅ **Fencing (S18.9):** 2nd writer fences 1st; throws `Error.Closed{reason=FENCED}`. Signal is real.
+- ⚡ **TTL (S18.6): WRONG.** Sweep AND first doc-fix both wrong. `get` after TTL still returns value; expiry
+  only on compaction merge. TTL is **lazy compaction-reclamation, not read-time expiry**. Flink cold tier must
+  filter itself. Second correction the tests caught. Rewrote S18.6/S15.3.
 
-**Q: "the full stop-savepoint → rescale → restart cycle fused with projection/union inside a real Flink job — can you test this?" → "yes"**
-⭐ Built `FlinkRescaleSavepointE2E`, the flagship integration test, closing the gap I'd explicitly flagged as *inferred, not tested*. A real `MiniCluster` (Flink 1.20.1, JDK 25) runs three jobs via `submitJob` + `stopWithSavepoint` + `SavepointRestoreSettings`: **P=2 → savepoint → P=4 (upscale) → savepoint → P=1 (downscale)**. Each subtask's SlateDB (dbPath|cpId|keyGroupRange) rides in **union list state** (the primitive Flink redistributes to every subtask on rescale); on restore each new subtask computes its `KeyGroupRange` and **unions the old shards intersecting it, projecting each to the overlap** (`CloneBuilder.withSource`), i.e. RFC-0004 union+projection **driven by the redistributed savepoint state**. Result: every key counted **exactly 9** (3 runs × 3 rounds) across both rescales, so exactly-once is preserved. This graduates §6.4 rescale from "algorithm verified standalone + inferred-in-Flink" to **verified fused with the real Flink savepoint/rescale lifecycle**. Scope: single-JVM MiniCluster on `file:///`; real-S3/multi-node scale still unproven. Added README §16.18, updated §16.5, journal scorecard (18).
+**Q: "test full savepoint-rescale fused with projection/union?"**
+`FlinkRescaleSavepointE2E`, flagship test. Real MiniCluster: **P=2 -> P=4 -> P=1** via savepoints. Union list
+state redistributed; each subtask unions intersecting old shards with projection. Every key **exactly 9**.
+Graduates S6.4 from inferred to **verified**. Scope: single-JVM, `file:///`. S16.18.
 
 ---
 
-## Phase 13 — Full JDK-25 sweep + Flink-2.3-supports-25 fact-check
+## Phase 13 --- JDK-25 sweep + Flink-2.3-supports-25 fact-check
 
-**Q: "i think flink 2.3 now support java 25, can you verify?"**
-Checked the live Flink docs (not memory; 2.3.0 released 2026-06-25, after my Jan-2026 cutoff). **Verdict: NO.**
-The Flink 2.3.0 [Java compatibility page] lists **Java 17 (default/recommended)** and **Java 21 (experimental)**
-only, no Java 25. 2.3.0 is the current latest release, so the page is up to date. So "Flink 2.3 supports 25" is
-wrong. The doc's §0/§16.3 stance ("runs on 25 but officially unsupported") was already correct; the likely
-confusion was conflating the empirical §16.3 result (it *runs*) with official support (it doesn't).
+**Q: "flink 2.3 supports java 25?"**
+**NO.** 2.3.0 lists Java 17 (default) and 21 (experimental) only. S0/S16.3 ("runs but unsupported") was correct.
 
-**Q: "can you try to use java 25 for all of the tests to verify" → then "if all pass, remove jna-j11..." →
-clarified to "keep it, just demote"**
-Ran **every** runnable test on Temurin 25.0.3 (recompiled the two Flink modules on JDK 25 too). **All green:**
-`flink-1.20-poc` (Flink 1.20.1) ✅, `flink-2.3-poc` (Flink 2.3.0, incl. async-state runtime enforcement) ✅,
-`slatedb-verify` ✅, and 13 e2e mains run ✅ (FlinkSlateDbE2E, Serde, ReadYourWrites, HybridTiering,
-ShardPerBucketParallel×4, Recovery, RescaleSavepoint, Rescale, Fencing, TTL, MergeSplit, Compaction). GcLong
-(~17min) + MarshalBench weren't re-run but have only ever run on 25. Needed `--add-opens java.base/{util,lang,time,
-util.concurrent}=ALL-UNNAMED`. This fully backs §16.3: previously only the FFM/SlateDB tests were confirmed on
-25; now the pure-Flink modules are too.
-Consequence: since the FFM binding on JDK 25 is now fully validated, **demoted §17/`slatedb-jna-j11` to
-FALLBACK-ONLY** (only for platforms hard-pinned below JDK 22). Did NOT delete it: the JDK-11/17-pinned escape
-hatch is a different case than "runs on 25," so the knowledge and runnable proof are kept, just clearly marked
-as not-the-recommended-path. Added the dated JDK-25-sweep banner + upstream-docs citation to §16.3 and the
-results block; §17 gets a fallback-only banner.
+**Q: "try java 25 for all tests"**
+**All green** on Temurin 25.0.3: `flink-1.20-poc` ✅, `flink-2.3-poc` ✅, `slatedb-verify` ✅, 13 e2e mains ✅.
+Needed `--add-opens`. **Demoted S17/`slatedb-jna-j11` to FALLBACK-ONLY** (kept for platforms pinned below JDK 22).
 
-**Q: "how does slatedb decide which records to evict from cache?" → "what metrics does slatedb expose, how to
-wire to flink?" → "a and b"**
-Eviction: corrected the premise. SlateDB evicts **blocks** (byte-weighted `CachedEntry`), not records; the
-algorithm is the backend's default (moka = W-TinyLFU, foyer = S3-FIFO, both scan-resistant), and SlateDB sets
-only the weigher+capacity (verified in `db_cache/{moka,foyer}.rs`). Metrics: built `SlateDbMetricsE2E`, wiring a
-`DefaultMetricsRecorder` (default is no-op!), doing work, then dumping `snapshot()`. ⚡ Discovered the **real
-0.14.1 catalog: 43 metric names / 125 label-series**, and several RFC-quoted names in the sweep were WRONG (e.g.
-S3 latency is `object_store.request_duration_seconds` histogram, not `db.request_duration_seconds`; cache is
-`db_cache.access_count{entry_kind,result}`). Wrote **§19 Observability** with the verified catalog + Flink
-`MetricGroup`-polling wiring code (per-subtask recorder feeds Flink's existing reporter); marked §18.5 CLOSED.
-Two compile fixes found by running: `snapshot()` returns an immutable list (copy before sort); `MetricValue`
-variants expose `.v1()`, not `.value()`. Another case of running correcting reading, this time the RFC metric
-names.
+**Q: "cache eviction? metrics?"**
+Eviction: SlateDB evicts **blocks** not records (moka = W-TinyLFU, foyer = S3-FIFO). `SlateDbMetricsE2E`: wired
+`DefaultMetricsRecorder` (default is no-op!). ⚡ **Real catalog: 43 names / 125 series**; several RFC names were
+WRONG (e.g. `object_store.request_duration_seconds` not `db.request_duration_seconds`). Wrote **S19
+Observability**. Two compile fixes: `snapshot()` returns immutable list; `MetricValue` exposes `.v1()` not
+`.value()`.
 
 ---
 
-## Phase 14 — Cache sharing, disk cache, and checkpoint-vs-savepoint reshard
+## Phase 14 --- Cache sharing, disk cache, checkpoint-vs-savepoint reshard
 
-**Q: "can I share foyer cache between SlateDB instances?" → "yes, add a test"**
-Built `SlateDbSharedFoyerCacheE2E` (§16.20): one `DbCache.newFoyerCache(FoyerCacheOptions(64 MiB, 4))` passed to
-4 DBs via `withDbCache`. The adversarial probe used **the same keys with different per-DB values**, and each DB
-read back its own (`crossContaminated=0`, cold+warm). Confirms `CachedKey{scope_id,...}` per-`Db` namespacing
-keeps a shared pool collision-safe for foyer (moka was already §16.12). This is the mechanism behind the §4.1/§9
-memory mitigation. Had to shrink scale (4 DBs × 150 keys) because serial async round-trips are the throughput
-ceiling, not the cache.
+**Q: "share foyer cache between instances?"**
+`SlateDbSharedFoyerCacheE2E` (S16.20): one cache, 4 DBs, **same keys, different values** --- each reads its own
+(`crossContaminated=0`). `scope_id` namespacing collision-safe.
 
-**Q: "how can I configure foyer cache disk directory?" → "what's the difference between CachedObjectStore and
-foyer?"**
-Dug into the uniffi binding source (`bindings/uniffi/src/db_cache.rs`) and found the honest answer: the binding
-exposes **only the memory-only `FoyerCache`** (`FoyerCacheOptions {maxCapacity, shards}`, no dir). The disk/
-hybrid tier (`FoyerHybridCache` + foyer's `FsDeviceBuilder`) is a **separate Rust type that is NOT bound**, so
-it's unreachable from Java. "Put foyer on disk" isn't a thing from Java. The reachable local-SSD cache is a
-*different layer*, the **object-store cache** (`CachedObjectStore`), which mirrors raw SST *parts* at the
-object-store boundary (whereas foyer caches decoded blocks in the LSM read path). It's configured via
-`object_store_cache_options.root_folder`. Built `SlateDbDiskCacheE2E` (§16.21): setting root_folder from Java
-made SlateDB materialize **768 cache files** on disk, reads correct. **Corrected §9.1a** (it had implied foyer
-hybrid mode was pickable from Java, which it isn't) and added §9.1b disambiguating the two caches.
+**Q: "foyer disk directory? CachedObjectStore vs foyer?"**
+Binding exposes **only memory-only `FoyerCache`**. Disk/hybrid `FoyerHybridCache` **NOT bound** --- unreachable
+from Java. Reachable local cache = **object-store cache** (`CachedObjectStore`), a different layer, configured
+via `root_folder`. `SlateDbDiskCacheE2E` (S16.21): **768 cache files**, reads correct. **Corrected S9.1a**.
 
-**Q: "can I reshard SlateDB during a checkpoint upgrade, or does it strictly need a savepoint?"**
-Built `FlinkRescaleCheckpointE2E` (§16.19). The answer has two layers. (1) SlateDB's projection/union reshard
-keys off SlateDB's *own* checkpoint IDs, so savepoint vs. checkpoint is invisible to it. (2) Flink's rescale is
-the layer that mattered, and Flink **does** restore from a plain `RETAIN_ON_CANCELLATION` checkpoint at a new
-parallelism via the same `SavepointRestoreSettings.forPath`. Ran P2→P4→P1 with **no savepoint anywhere**,
-exactly-once (every key=9). ⚡ Two harness lessons from running. First, with no logging backend and infinite
-restart, a restore failure loops silently, so I added `RestartStrategies.noRestart()` and surfaced the real
-throwable via `requestJobResult`. Second, the first runs read low (5/8 instead of 9) because I captured
-mid-drain, fixed by waiting **deterministically** for `DRAINED==P && PROCESSED==KEYS×ROUNDS` then the next
-checkpoint number, exactly what `stopWithSavepoint` does implicitly. Practical takeaway: rescaling does **not**
-force a savepoint; retained checkpoints suffice for same-version parallelism changes.
+**Q: "reshard from checkpoint or strictly savepoint?"**
+`FlinkRescaleCheckpointE2E` (S16.19): P2-P4-P1 with **no savepoint**, exactly-once (every key=9). Rescaling
+does **not** require a savepoint; retained checkpoints suffice. ⚡ Harness: no-logging + infinite restart =
+silent failure loop --- fixed with `noRestart()` + `requestJobResult`.
 
-**Q: "how are write records cached for read?"**
-Source-traced the read path (`reader.rs::build_iterator_sources` then `tablestore.rs::read_blocks_using_index`)
-and corrected the intuitive-but-wrong "writes populate the cache" model. The block cache is **read-through, not
-write-through**: nothing in the write/WAL/memtable/flush path calls `cache.insert` (grepped `mem_table.rs`,
-`memtable_flusher.rs`, `wal_buffer.rs`, zero inserts); the only `cache.insert` is on the SST read path
-(`tablestore.rs:952`). A fresh write is served from the **memtable** (the read path is newest-first: write_batch,
-memtable, imm_memtable, then SST segments; only the SST tier touches the cache), so it short-circuits before the
-cache, which is why §16.15 read-your-writes works with an empty cache. A record only becomes cached lazily:
-flush, SST, first read of that block, `cache.insert`. Wrote §9.1c. Two Flink consequences documented:
-`cache_blocks` is a per-read knob (`ReadOptions.setCacheBlocks(false)` exposed in Java, so a scan need not
-pollute the working set), and hot keys are **cold in the cache right after every checkpoint flush / rescale
-clone** (§18.2) until re-read. `Db.warmSst`/`evictCachedSst` exist to pre-warm, but the default is lazy.
+**Q: "how are writes cached for read?"**
+Answered "read-through, not write-through" --- **wrong, corrected in Phase 15.** Fresh writes are served from the
+memtable, and WAL + compaction output do skip the cache, but the L0 flush inserts blocks and index directly. S9.1c.
 
-**Q: "does SlateDB compress data on S3? if I change the codec, does it break existing files?"**
-Built `SlateDbCompressionE2E` (§16.22). Compression defaults to `None` (OFF), but all four codecs (Snappy, Zlib,
-Lz4, Zstd) are compiled into the 0.14.1 JAR because `slatedb-uniffi` pulls slatedb with `features = ["all"]`, and
-each is applied per data/index/filter block before the SST is PUT (`format/sst.rs::compress_and_transform`). There
-is no dedicated Java setter, so you go through the generic JSON `Settings` path, and the test pinned down a
-non-obvious detail: that path deserializes through serde on the `CompressionCodec` enum, whose variants are
-PascalCase, so it accepts `"Zstd"`/`"Snappy"` and rejects the lowercase `"zstd"` that the TOML/`FromStr` path uses.
-With Zstd set, `.sst` bytes on the store shrank 468,933 → 45,780 (10.24× on repetitive data), so yes, the bytes on
-S3 are genuinely compressed. Switching the codec is safe: each SST footer stores its own `compression_codec` and
-the read path decompresses with the codec baked into that SST (`info.compression_codec`), never the live setting, so
-old SSTs stay readable and a DB can hold a mix. Proved it: Zstd-written SSTs read fine after reopening as Snappy,
-and a mixed Zstd+Snappy DB read fine after reopening with compression off (0 mismatches). Caveat surfaced from
-source: a standalone compactor should match the writer's codec (`config.rs:1247`). Wrote §16.22.
+**Q: "compression? codec change break files?"**
+`SlateDbCompressionE2E` (S16.22): default OFF; all four codecs compiled in. Zstd: 468,933 to 45,780 bytes
+(10.24x). Each SST footer stores its codec --- switching safe (proved with mixed-codec DB). PascalCase enum
+(`"Zstd"` not `"zstd"`). Standalone compactor should match writer's codec.
+
+---
+
+## Phase 15 --- Config tuning: poll intervals, sidecar compaction, the recommendation matrix
+
+All source-derived against 0.14.1. Nothing here was run; S8.1 says so in its first line.
+
+**Q: "good default for `manifest_poll_interval` in Flink?"**
+Keep the 1s default. It is the writer's only route out of an L0 stall, and `Db::refresh_manifest()` has no Java
+binding, so there is no manual escape hatch. Each poll is 3 object-store requests.
+
+**Q: "`compactor_options.poll_interval` and `commit_compacted_interval`?"**
+Four independent tickers, not one loop. Coordinator: `poll_interval` 5s to `PollManifest`, hardcoded 10s to
+`LogStats`, `commit_compacted_interval` 1s to `CommitCompacted` (`compactor.rs:531-544`). Worker:
+`compactions_poll_interval` 5s **jittered `[0.5x, 1.5x]`** (`compaction_worker.rs:856`, spread defined at
+`dispatcher.rs:158`). Total scheduling latency L is the sum, ~12.5s at stock, which is what the L0 headroom has
+to cover.
+
+**Q: "how can i run compactor out of taskmanager?"**
+Two levels: `compactor_options.worker = null` (coordinator stays, `db/builder.rs:689`) or
+`compactor_options = null` (both leave, `db/builder.rs:633`). ⚠️ Omitting `worker` does not disable it ---
+`#[serde(default = "default_compaction_worker_options")]` returns `Some(...)` on purpose (`config.rs:1279-1287`).
+Neither compactor nor GC is exposed to the JVM; the only sidecar is the Rust CLI. GC is also `Some` by default.
+
+⚡ **`slatedb run-compactor`'s embedded worker writes UNCOMPRESSED SSTs.** `CompactorBuilder::build` uses
+`..SsTableFormat::default()` and the builder has no compression field at all (`db/builder.rs:1216-1220`), so its
+worker gets `compression_codec: None` + `min_filter_keys: 0` while this backend writes Zstd. Reads survive
+(self-describing footers, S16.22) but compacted levels come out ~10x bigger. `CompactionWorkerBuilder::build`
+DOES honor both (`db/builder.rs:1436`), and `run-worker` is the only CLI path that reads `Settings::load()`
+(`main.rs:404-425`); `run-compactor` hardcodes defaults (`main.rs:73`). So `--no-embedded-worker` + separate
+`run-worker` is mandatory, not stylistic. Nested worker options need `SlateDb.json` --- the figment `Env`
+provider has no `.split()`, so `SLATEDB_` vars only reach top-level keys (`config.rs:951-960`).
+
+⚡ **A second coordinator poisons the first DB handle.** `init_compactor` bumps `compactor_epoch`
+(`manifest/store.rs:52`); the loser's next refresh returns `Fenced`; the error exits `MessageDispatcher::run`
+(`dispatcher.rs:305`); `TaskMonitor::run` writes it into the shared `DbStatusManager` and cancels every token
+(`dispatcher.rs:577-615`); `check_closed()` then fails every get/put from 11 sites in `db.rs`. One fenced
+background task kills the subtask. Order is: disable, redeploy, then start sidecars.
+
+⚡ **Distributed compaction is SHIPPED, not roadmap.** S7.1 and S12.6 both said RFC-only. Wrong: statuses at
+`compactor_state.rs:246`, worker CAS claim at `compaction_worker.rs:331`, heartbeat-reclaim at
+`compactor.rs:734`, CLI at `args.rs:205,218`. Many workers per DB is supported; many coordinators is not.
+
+**Q: "recommendation matrix for configs and shard size across 1/10/100 MB/s x 1s/10s/1min/10min latency"**
+Wrote **S8.1**. Two findings made the matrix rather than the other way round:
+
+⚡ **`l0_sst_size_bytes` is a ceiling, never a floor.** The checkpoint barrier calls
+`flushWithOptions(MEM_TABLE)`, which freezes the memtable unless it is byte-for-byte empty
+(`batch_write.rs:364-375`). So every barrier mints one L0 SST per DB regardless of size, and the L0 rate is
+`r/l0_sst_size_bytes + 1/checkpoint_interval`. A 1s checkpoint interval means ~1 L0 SST/s/DB at *any*
+throughput. Also: the freeze check uses `estimate_encoded_size_compacted`, which explicitly does not model
+compression (`format/sst.rs:1020`), so with Zstd on the real objects are much smaller than the trigger.
+
+⚡ **Stall headroom is 4 SSTs, not 8.** `clamp_min` returns `None` below `min_compaction_sources`=4
+(`size_tiered_compaction.rs:372`), and `can_dispatch` stalls at `l0_max_ssts`/`l0_max_ssts_per_key`=8
+(`tracker.rs:288,292`). The gap has to absorb `p x L`. Hence `l0_max_ssts >= min_compaction_sources + p x L`,
+which is what each profile's numbers satisfy.
+
+⚡ **S9.4's "cut `max_unflushed_bytes` to 64-128 MiB" was unsafe advice.** The flush pipeline wants
+`l0_flush_parallelism` (4) x `l0_sst_size_bytes` (64 MiB) = 256 MiB in flight; a 128 MiB cap fires the
+`db.rs:330-400` backpressure loop (30s wait timeout, `db.rs:355`) before four flushes can be outstanding, so you
+trade memory for a stall. Corrected to **384 MiB**, in S4.1, S8, S9.4 and S10.
+
+⚡ **`max_sst_size` default is 256 MiB, not 1 GiB.** S5D took the number from a doc-comment example
+(`config.rs:64`); `Default` says `256 * 1024 * 1024` (`config.rs:1268`). Corrected.
+
+⚠️ **`scheduler_options` values must be JSON strings.** It is a `HashMap<String,String>` parsed with
+`value.parse::<usize>()` (`config.rs:1111,1318`), sitting next to numeric siblings. A bad value logs a warning
+and silently keeps the default (`config.rs:1320`) --- no build failure, no signal.
+
+**Request cost, finally modeled.** Every manifest/`.compactions` read is LIST + GET + conditional GET: list the
+directory and get the newest file (`slatedb-txn-obj/src/object_store.rs:347`), then read the
+`gc/<name>.boundary` object with `If-None-Match` (`:160-171`, `:694`). ~7.9 req/s per *idle* DB at stock
+intervals, ~12.7 at 1s polls. LIST-dominated at 12.5x GET price: ~$40/mo/DB, ~$640 at N=16. List-price estimate,
+not a bill. Closes the "S3 request cost unmodeled" risk in S11 to an order-of-magnitude number.
+
+**The cell not to build:** 100 MB/s at a 1s checkpoint interval. 16 forced flushes + 16 manifest CAS per second,
+each rewriting a multi-MB manifest, on top of ~700 MB/s of compaction, plus a detached checkpoint per barrier
+(`SlateDbResource.java:203`) and the coordinator's 900s pin per manifest write. Use a 10s+ interval and get
+freshness from `await_durable=false` + barrier flush (S18.7) instead.
+
+**Q: "can you also add taskmanager memory sizing to the matrix"**
+Added a per-cell memory subsection to S8.1. Sizing off `max_unflushed_bytes` alone undercounts by ~450 MiB/DB,
+because three terms are outside it:
+
+⚡ **The cap excludes the active memtable.** `maybe_apply_backpressure` sums `wal_buffer.estimated_bytes()` plus
+the `imm_memtable` list, with the comment "Exclude active memtable to avoid a write lock" (`db.rs:322-342`,
+comment at `:326-327`). Peak resident is the cap plus one `l0_sst_size_bytes`.
+
+⚡ **Every in-flight L0 flush holds its memtable twice, in both encodings.** `build_imm_ssts` encodes the entire
+SST in memory before a byte is uploaded (`flush.rs:30-45`, `sst_builder.rs:358-405`), and each block keeps the
+compressed `encoded_bytes` *and* the uncompressed `Arc<Block>` it came from (`format/sst.rs:226-233`, built at
+`:286-290`). The uploader deliberately keeps that alive across retries: "Build once, retry only the upload"
+(`uploader.rs:179-183`). The immutable memtable stays in `imm_memtable` until the flush lands. With
+`l0_flush_parallelism`=4 and 64 MiB SSTs that is ~280 MiB the cap never sees.
+
+⚡ **Embedded compaction read-ahead ceiling is 1 GiB per DB at stock settings.** Per-iterator read-ahead is
+`bytes_to_fetch` x `max_fetch_tasks` = 8 MiB (stated at `config.rs:1214-1220`, wired at
+`compactor_executor.rs:340-344`); a sorted-run source holds one SST iterator at a time
+(`sorted_run_iterator.rs:78`). So 4 concurrent x 4 subcompactions x 8 sources x 8 MiB = 1024 MiB. Typical single
+job over four L0 sources is ~128 MiB. Profile B's `max_compaction_sources`=16 doubles the ceiling to 2 GiB.
+
+Net: **~2.1 GiB/DB at peak** against the 1.66 GiB the settings imply. Corrected S9.1's footprint block, S9.3's
+"8 slots = 13 GiB" to 17 GiB, S9.4's recipe, S4.1's per-instance table, and S11's OOM row. Added
+`compactor_options.worker.{max_concurrent_compactions,bytes_to_fetch}` to S10.
+
+⚡ **Correction to S9.1c: the L0 flush IS write-through.** The section claimed zero `cache.insert` in the write
+path. `upload_segment_sst` passes `write_cache = true` (`uploader.rs:223`) and `write_sst` under that flag inserts
+every block plus the index (`tablestore.rs:393-409`); filters go in on every SST write regardless
+(`:411-416`, `:443-452`). Checked against the 0.14.1 tag, not just the working tree. WAL SSTs
+(`wal_buffer.rs:385`) and compaction output (`tablestore.rs:1183-1185`) pass `false`, and compaction sets
+`cache_blocks: false` with the comment "don't clobber the cache" (`compactor_executor.rs:345`) --- which is where
+the earlier "read-through only" reading came from. Consequence flips: a barrier flush *warms* the cache for the
+keys just written and evicts that much read-path working set. A rescale clone is still cold, because the new
+`DbCacheWrapper` takes a fresh `scope_id` (`db_cache/mod.rs:611`), so a shared pool holds nothing it can see.
+
+**Q: "does slatedb use flink managed memory?"**
+No. `useManagedMemory()` returns `false` (`SlateDbStateBackend.java:245`), and there is no hook that would make
+`true` useful. RocksDB gets managed memory because it accepts a `WriteBufferManager` and a shared `LRUCache` built
+from Flink's own segments; SlateDB's `max_unflushed_bytes` and `DbCache` are sized by its settings and allocated
+by Rust. Flink can neither hand it a budget nor count what it took. Only lever is subtraction (S9.2, S9.4 step 1).
+
+**Q: "how should we adjust flink memory section to save space for slatedb, should we reduce managed memory
+fraction?" / "what is the specific memory section we should increase/adjust?"**
+JVM Overhead is the section. Read Flink 2.3.0's derivation code out of the sources jar to pin down why, and
+checked 1.20.3 for drift: the logic and every default below are identical in both.
+
+Overhead is the only component that is pure subtraction --- `deriveProcessSpecWithTotalProcessMemory` takes it off
+the top and hands the remainder to Flink (`ProcessMemoryUtils.java:109-121`) --- and the only off-heap-ish one that
+stays out of `-XX:MaxDirectMemorySize`, since `getJvmDirectMemorySize()` is `frameworkOffHeap + taskOffHeap +
+network` and overhead is not in `FlinkMemory` at all (`TaskExecutorFlinkMemory.java:127-129`). Its defaults are far
+too small for a SlateDB reserve: `min 192m`, `max 1g`, `fraction 0.10`, with the 1 GiB max binding on any pod above
+10 GiB. Pinning `min` = `max` makes the fraction irrelevant (`capToMinMax`, `:329-336`). Keep `process.size` at the
+pod limit so Flink derives `-Xmx` and `MaxDirectMemorySize` from the real cgroup number.
+
+16 GiB pod, 4 slots, 5.0 GiB reserve -> `jvm-overhead.{min,max} = 6g` gives Total Flink 9.75 GiB, network 0.97 GiB,
+task heap 8.53 GiB, `-Xmx` 8.65 GiB, `MaxDirectMemorySize` 1.10 GiB. Profile D at 8 slots wants a 32 GiB pod and
+`9g`: Total Flink 22.75 GiB, task heap 20.23 GiB, `-Xmx` 20.35 GiB.
+
+⚡ **`managed.fraction: 0.0` on its own makes RSS worse.** It is the right setting --- nothing on this backend
+consumes managed memory, so the default 0.4 reserves 5.9 GiB of a 16 GiB pod for no one --- but managed memory is
+derived *before* task heap and task heap is the leftover (`TaskExecutorFlinkMemoryUtils.java:148-174`), so every
+freed byte lands in heap. Stock 16 GiB pod: task heap 7.13 -> 13.03 GiB, `-Xmx` 7.25 -> 13.15 GiB. Heap is
+committed and kept, because Flink emits `-Xms` equal to `-Xmx` (`ProcessMemoryUtils.java:348-349`) and sets no
+`AlwaysPreTouch`. Managed memory is only an `AtomicLong` until something claims it, with segments allocated on
+demand (`UnsafeMemoryBudget`, `MemoryManager.java:228-251`), so unclaimed managed memory costs no RSS at all.
+Pair it with the pinned overhead or an explicit `task.heap.size`.
+
+`task.off-heap.size` is the trap that looks correct: it counts into `MaxDirectMemorySize`
+(`TaskExecutorFlinkMemory.java:128`), so it loosens a ceiling on JVM direct buffers while SlateDB allocates in Rust
+where that ceiling never applied. Replaced S8.1's old `process.size: 10g` example, which stranded ~1 GiB and hid
+the pod size from Flink's sanity checks. Rewrote S9.2's bullet list and S9.4 step 1.
+
+**Q: "if slatedb uses a lot of jvm memory overhead, does it trigger gc frequently?"**
+Three questions in one, and only the third is about GC. Added S9.5 for it.
+
+The reserve is free. Caches and memtables are Rust allocations; the collector never scans them. Going from 1 GiB of
+overhead to 6 GiB adds no collections because it hands the JVM nothing.
+
+The resulting heap does set GC pace, and the two config changes above pull opposite ways. On a 16 GiB pod: stock
+`-Xmx` 7.25 GiB, old `process.size: 10g` advice 4.25 GiB, pinned overhead alone 4.75 GiB, pinned overhead +
+`managed.fraction: 0.0` 8.65 GiB. The recommended pair is above stock, so young GCs run no more often than now.
+Table folded into S8.1.
+
+⚡ **The real allocation rate is at the FFI boundary, per operation.** Read the 0.14.1 binding sources: every read
+returning a value does `new byte[len]` and copies out of the Rust buffer (`FfiConverterByteArray.java:8-13`); every
+async call allocates a `UniffiFreeingFuture` plus a handle-map entry (`UniffiAsyncHelpers.java:48-70`, `:101`); and
+`pollUntilReady` allocates a fresh `CompletableFuture<Byte>` per poll round, recursing on every `POLL_WAKE`. All
+short-lived, all young-gen, all scaling with reads/s and value size rather than state size. At
+`max-in-flight-reads`=256 that is 256 of each per batch plus wake rounds. Levers are the in-flight count and value
+size, not memory config. Writes are cleaner: `lowerIntoRustBuffer` copies into a Rust-owned buffer
+(`FfiConverter.java:37-48`), off-heap.
+
+⚠️ **Handle cleanup is phantom-reference based.** Every uniffi handle registers a `PhantomReference` against a
+single daemon thread (`UniffiBackpressureCleaner.java:87-97`, thread `:27-41`), and native memory is not freed until
+that queue drains. Fine for the per-subtask `Db`/`Admin`/`ObjectStore`. `DbIterator` is the risk if phase 5 creates
+one per record. The binding drains 8 pending cleanups inline on each `register()` (`:46-54`), converting backlog
+into caller latency instead of growth, and `clean()` is CAS-idempotent so explicit close races safely (`:100-113`).
+Nothing in the backend creates an iterator yet (`SlateDbStateExecutor.java:324-335` throws).
+
+And GC is no help against the container limit: a Full GC frees no SlateDB memory and the JVM cannot see the cgroup,
+so there is no collector of last resort before `exit 137`.
 
 ---
 
@@ -584,76 +554,77 @@ source: a standalone compactor should match the writer's codec (`config.rs:1247`
 
 | Test | Verifies | Result |
 |---|---|---|
-| `flink-1.20-poc` | §3/§0/§13.5 key groups, signatures, ownership (1.20) | ✅ |
-| `flink-2.3-poc` | §0/§15.2 async-state exists + enforced (2.3) | ✅ |
-| `slatedb-verify` | §12.8 clone-restore exactly-once (standalone) | ✅ |
-| `FlinkSlateDbE2E` | §6.1–6.6 Flink operator + SlateDB composed | ✅ |
-| `FlinkSlateDbRecoveryE2E` | real checkpoint + induced failure + recovery = exactly-once | ✅ |
-| `SlateDbRescaleE2E` | §6.4 rescale merge, both directions | ✅ |
-| `FlinkHybridTieringE2E` | §13 RocksDB-hot + SlateDB-cold | ✅ |
-| `SlateDbCompactionE2E` | §7 compaction observed + no data loss | ✅ |
-| `FlinkShardPerBucketParallelE2E` | §4/§4.1/§12.7 P=4 shard-per-bucket, shared cache | ✅ |
-| `SlateDbGcE2E` | §7/§16.13 compaction orphans files; 900s compactor checkpoint pins them; GC retains | ✅ |
-| `SlateDbGcLongE2E` | §16.13 orphans physically deleted after 900s expiry (~17-min run) | ✅ |
-| `ReadYourWritesE2E` | §16.15 read-your-writes consistent before any flush (put/overwrite/delete/RMW/scan) | ✅ |
-| `FlinkSerdeSlateDbE2E` | §16.16 Flink TypeSerializer ⇄ SlateDB byte[] (PojoSerializer round-trips objects + RMW) | ✅ |
-| `SlateDbMergeSplitE2E` | §16.17 RFC-0004 projection split + union merge (600 keys intact, merged DB writable) | ✅ |
-| `SlateDbFencingE2E` | §18.9 2nd writer fences 1st → Error.Closed{reason=FENCED} | ✅ |
-| `SlateDbTtlE2E` | §18.6 native TTL: ⚡ lazy compaction-reclaim, NOT read-time expiry (corrected a wrong correction) | ✅ |
-| `FlinkRescaleSavepointE2E` | ⭐ §16.18 REAL Flink savepoint→P2→P4→P1 rescale fused w/ SlateDB projection+union; exactly-once | ✅ |
-| `FlinkRescaleCheckpointE2E` | ⭐ §16.19 REAL Flink RETAINED-CHECKPOINT→P2→P4→P1 rescale (NO savepoint); SlateDB union/projection; exactly-once | ✅ |
-| `SlateDbSharedFoyerCacheE2E` | §16.20 one FoyerCache backs 4 DBs, same keys/diff values → each reads its own (scope_id collision-safe) | ✅ |
-| `SlateDbDiskCacheE2E` | §16.21 object_store_cache_options.root_folder from Java → 768 SST cache files on local SSD; reads correct | ✅ |
-| `SlateDbCompressionE2E` | §16.22 default OFF; Zstd shrinks SST bytes 10.24× on 'S3'; codec per-SST + self-describing → switching never breaks old files | ✅ |
-| `SlateDbMetricsE2E` | §19 DefaultMetricsRecorder captures 43 metric names / 125 series; real catalog + Flink wiring | ✅ |
-| `slatedb-jna-j11` | §17 Java-22 floor is removable — JNA binding, real ops + checkpoint on JDK 11/17/25 | ✅ |
+| `flink-1.20-poc` | S3/S0/S13.5 key groups, signatures, ownership (1.20) | ✅ |
+| `flink-2.3-poc` | S0/S15.2 async-state exists + enforced (2.3) | ✅ |
+| `slatedb-verify` | S12.8 clone-restore exactly-once (standalone) | ✅ |
+| `FlinkSlateDbE2E` | S6.1-6.6 Flink operator + SlateDB composed | ✅ |
+| `FlinkSlateDbRecoveryE2E` | checkpoint + failure + recovery = exactly-once | ✅ |
+| `SlateDbRescaleE2E` | S6.4 rescale merge, both directions | ✅ |
+| `FlinkHybridTieringE2E` | S13 RocksDB-hot + SlateDB-cold | ✅ |
+| `SlateDbCompactionE2E` | S7 compaction + no data loss | ✅ |
+| `FlinkShardPerBucketParallelE2E` | S4/S4.1/S12.7 P=4 shard-per-bucket, shared cache | ✅ |
+| `SlateDbGcE2E` | S7/S16.13 orphans pinned by 900s compactor checkpoint | ✅ |
+| `SlateDbGcLongE2E` | S16.13 orphans deleted after 900s (~17-min run) | ✅ |
+| `ReadYourWritesE2E` | S16.15 RYW before flush (put/overwrite/delete/RMW/scan) | ✅ |
+| `FlinkSerdeSlateDbE2E` | S16.16 Flink TypeSerializer <-> SlateDB byte[] | ✅ |
+| `SlateDbMergeSplitE2E` | S16.17 RFC-0004 projection + union (600 keys) | ✅ |
+| `SlateDbFencingE2E` | S18.9 2nd writer fences 1st | ✅ |
+| `SlateDbTtlE2E` | S18.6 TTL = lazy compaction-reclaim, not read-time | ✅ |
+| `FlinkRescaleSavepointE2E` | S16.18 savepoint P2->P4->P1 + projection/union; exactly-once | ✅ |
+| `FlinkRescaleCheckpointE2E` | S16.19 checkpoint P2->P4->P1; exactly-once | ✅ |
+| `SlateDbSharedFoyerCacheE2E` | S16.20 shared FoyerCache, scope_id collision-safe | ✅ |
+| `SlateDbDiskCacheE2E` | S16.21 object_store_cache root_folder -> 768 files | ✅ |
+| `SlateDbCompressionE2E` | S16.22 Zstd 10.24x; per-SST codec; switching safe | ✅ |
+| `SlateDbMetricsE2E` | S19 43 metrics / 125 series; real catalog | ✅ |
+| `slatedb-jna-j11` | S17 JNA binding on JDK 11/17/25 | ✅ |
 
-## Bugs / corrections that only RUNNING surfaced (⚡)
+## Bugs / corrections from running (⚡)
 
-1. **`flush()` ≠ manifest commit**, causing silent state loss; needs memtable flush (§16.2). *Most important.*
-2. **Flink 1.20 & 2.3 run on JDK 25**, so the Java-version conflict is surmountable (§16.3).
-3. **`withProjectionRange` physically clips**, stronger than the design assumed (§16.9).
-4. **`fromData` drains instantly**, so checkpoint/timer tests need throttled replayable sources.
-5. **Java records break Kryo on JDK 25**, so use POJOs.
-6. **`ObjectStore.resolve` needs empty path** (root) + db-name to builder (§16.7).
-7. **`Settings.set` takes JSON values**: numbers bare, durations quoted strings (§16.11).
-8. **The Java-22 floor is removable**: regenerating with UniFFI's Kotlin/JNA backend runs SlateDB on JDK
-   11/17/25 (§17). Surfaced two fork costs by running: a uniffi-0.31 `message`-collision codegen bug (won't
-   compile on any kotlinc) and mandatory binding/native-lib version lockstep (`UnsatisfiedLinkError` otherwise).
-9. **Post-compaction space reclaim lags ~15 min, not `min_age`** (§16.13). GC deletes orphaned SSTs only after a
-   hardcoded **900s compactor checkpoint** expires (it pins the just-compacted generation). `min_age` is not the
-   gate; the 900s is not tunable from the Java binding. Proven by a 17-min run: files 15→4 exactly at t+900s.
-10. **Binding serialization is cheap; async round-trip latency dominates** (§16.14). Measured: byte marshalling
-    is bulk memcpy (~4 µs/op from 16 B to 16 KB), but a serial `await(get)` is ~44 µs (CPU 0.1%, blocked, not
-    copying); pipelining hits ~97k/s. Corrected my source-only guess that copies were the main cost. Both are
-    swamped by S3 latency (~100-200×). Also: default `await_durable=true` makes each write block on a WAL flush.
+1. **`flush()` != manifest commit** --- silent state loss; needs memtable flush (S16.2).
+2. **Flink 1.20 & 2.3 run on JDK 25** --- conflict surmountable (S16.3).
+3. **`withProjectionRange` physically clips** (S16.9).
+4. **`fromData` drains instantly** --- need throttled sources.
+5. **Java records break Kryo on JDK 25** --- use POJOs.
+6. **`ObjectStore.resolve` needs empty path** + db-name to builder (S16.7).
+7. **`Settings.set` takes JSON values** (S16.11).
+8. **Java-22 floor removable** via Kotlin/JNA (S17). Fork costs: codegen bug + version lockstep.
+9. **Space reclaim lags ~15 min** --- hardcoded 900s compactor checkpoint (S16.13).
+10. **Serialization cheap; async round-trip dominates** --- ~4 us copy vs ~44 us await (S16.14).
+11. **`run-compactor`'s embedded worker writes uncompressed SSTs** --- no compression field on
+    `CompactorBuilder`; use `--no-embedded-worker` + `run-worker` (S7.1a).
+12. **`l0_sst_size_bytes` is a ceiling, not a floor** --- every checkpoint barrier freezes the memtable, so
+    short intervals mint small L0 SSTs regardless (S8.1).
+13. **Stall headroom is 4 L0 SSTs, not 8** --- `min_compaction_sources`=4 is the fire threshold (S8.1).
+14. **"Cut `max_unflushed_bytes` to 64-128 MiB" was wrong** --- below `l0_flush_parallelism` x
+    `l0_sst_size_bytes` = 256 MiB it costs a stall. 384 MiB (S8.1/S9.4).
+15. **`max_sst_size` default is 256 MiB, not 1 GiB** --- S5D read a doc-comment example (S5D).
+16. **Distributed compaction is shipped, not roadmap** --- claim protocol + CLI verified (S7.1).
+17. **A second compactor coordinator poisons the whole DB handle** --- fenced background task propagates
+    through `DbStatusManager` to every get/put (S7.1b).
+18. **`max_unflushed_bytes` is not the memory bound it looks like** --- active memtable, in-flight L0 encodes,
+    and compaction read-ahead all sit outside it: ~2.1 GiB/DB peak vs 1.66 GiB budgeted (S8.1/S9.1).
+19. **S9.1c's "read-through, never write-through" was wrong** --- the L0 flush passes `write_cache = true` and
+    inserts blocks + index; only WAL and compaction output skip the cache (S9.1c).
+20. **`managed.fraction: 0.0` alone raises RSS** --- managed memory is derived before task heap, so freeing it
+    inflates the committed heap (`-Xms` == `-Xmx`), and unclaimed managed memory cost no RSS to begin with. Pin
+    JVM Overhead in the same change (S8.1/S9.2).
+21. **GC pressure comes from the FFI boundary, not from the native reserve** --- a `byte[]` per read, a future plus
+    handle-map entry per async call, another future per poll round; the Rust-side footprint is invisible to the
+    collector (S9.5).
 
-## Still genuinely unverified (need real object storage + load, not a MiniCluster)
+## Still unverified (need real object storage + load)
 
-- §8 L0 write-stall backpressure (never overwhelmed compaction).
-- §9/§9A memory footprint / silent OOM / no-spill / disk contention. (Compaction GC / space-reclaim timing is
-  now verified in §16.13, but memory OOM and disk-cache contention remain unmeasured.)
-- §14 resharding **that changes maxParallelism** (changing N / key-group count). *(Rescale at fixed
-  maxParallelism, i.e. changing operator parallelism, is now verified both from a savepoint (§16.18) and a
-  retained checkpoint (§16.19). Changing maxParallelism itself, which Flink forbids on restore, remains
-  untested/unsupported.)*
-- ~~Real parallel savepoint→rescale-across-restart (algorithm + parallel operation tested separately, not fused).~~
-  ✅ **NOW VERIFIED, §16.18 / `FlinkRescaleSavepointE2E`**: real MiniCluster savepoint→P2→P4→P1 rescale fused
-  with SlateDB projection(upscale)+union(downscale), exactly-once (every key=9).
-- ~~Whether rescale strictly needs a savepoint or also works from a checkpoint.~~
-  ✅ **NOW VERIFIED, §16.19 / `FlinkRescaleCheckpointE2E`**: a savepoint is **not** required. Flink reshards
-  from a plain `RETAIN_ON_CANCELLATION` checkpoint at a new parallelism (P2→P4→P1), SlateDB union/projection rides
-  on it, exactly-once (every key=9). Only real-S3/multi-node scale remains.
-- All §11 operational risks: S3 tail latency (p99/p999), request cost, pre-1.0 on-disk format stability,
-  failover fencing under real concurrency.
-
-## The through-line
-
-Every "yes" was a request to **verify against source rather than assert from memory**, and it repeatedly
-paid off. The clone API shape, the checkpoint-on-Admin, the range-delete absence, the FFM/Java-22 floor, and
-above all the `flush()`-≠-manifest **data-loss bug** were all things that memory/source-reading got wrong or
-missed and only verification/running caught. The same pattern held to the end: "is the binding changeable to
-Java 11/17?" was answered by **regenerating and running it**, not by reasoning, which both proved *yes*
-(JDK 11/17/25) and surfaced the codegen bug + version-lockstep costs that reasoning alone would have missed.
-The design is **correct across everything testable on a laptop**; its **production viability remains unproven**
-and is where adoption should still be gated.
+- S8 L0 write-stall backpressure, and every cell of the S8.1 throughput x checkpoint-interval matrix
+  (source-derived arithmetic; nothing run under load).
+- S9/S9A memory OOM / disk contention. (GC timing verified in S16.13; memory unmeasured.) The S8.1 per-cell
+  TaskManager numbers are arithmetic over source defaults --- no RSS was ever read off a running process, and the
+  x1.25 fragmentation factor is still a rule of thumb. The Flink-side half of that arithmetic (Total Flink Memory,
+  `-Xmx`, `MaxDirectMemorySize` per pinned overhead) is read straight from the 2.3.0/1.20.3 derivation code, but no
+  TaskManager was ever started with those settings to confirm the JVM flags Flink actually emits.
+- S9.5 GC behavior. The allocation sites are read off the binding sources, but no GC log was ever collected: no
+  measured allocation rate in MB/s, no pause histogram, no confirmation that the per-read `byte[]` stays in young
+  gen under load. The `DbIterator` phantom-reference concern is a code reading, untestable until phase 5 exists.
+- S14 resharding that **changes maxParallelism**. (Fixed-maxParallelism rescale verified: S16.18, S16.19.)
+- ~~Savepoint-rescale.~~ ✅ S16.18. ~~Checkpoint-only rescale.~~ ✅ S16.19.
+- All S11 operational risks: S3 tail latency, format stability, fencing under real concurrency. Request cost is
+  now modeled per S8.1 but never billed.

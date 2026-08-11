@@ -19,3 +19,6 @@ libinspect/
 .idea/
 *.iml
 .vscode/
+
+# Local MCP tooling state (Serena cache, memories, project config)
+.serena/
