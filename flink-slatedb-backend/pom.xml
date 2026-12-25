@@ -1,0 +1,202 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <groupId>io.slatedb.flink</groupId>
+  <artifactId>flink-slatedb-backend</artifactId>
+  <version>0.1.0-SNAPSHOT</version>
+  <packaging>jar</packaging>
+
+  <!--
+    A SlateDB-backed AsyncKeyedStateBackend for Flink 2.x. Plan and phase order: README §15.7.
+
+    Flink 2.3.0 compiles to class-file version 55 (JDK 11). SlateDB's uniffi JAR is version 66
+    and needs the FFM API, so the floor here is JDK 22. The constraint runs one way: a JDK 23
+    build reads Flink's version-55 classes fine.
+
+    JDK 21 does NOT work, even though it ships java.lang.foreign, because all 444 classes in
+    slatedb-uniffi-0.14.1.jar are version 66 and a 21 runtime rejects them with
+    UnsupportedClassVersionError before any API is touched. The enable-preview flag does not help.
+    Flink officially supports 17 and 21 only, so every supported Flink JVM is below this floor.
+    Root README §16.3.
+
+    Async SPI only. On 1.20 there is no async state framework, so a synchronous backend over
+    ms-scale object-store reads blocks the task thread on every access (README §15.2).
+
+    Registration is by fully-qualified factory class name, because StateBackendLoader only
+    hardcodes hashmap / rocksdb / forst and reflects on everything else:
+      state.backend.type: io.slatedb.flink.state.SlateDbStateBackendFactory
+  -->
+
+  <properties>
+    <maven.compiler.release>23</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <flink.version>2.3.0</flink.version>
+    <slatedb.version>0.14.1</slatedb.version>
+  </properties>
+
+  <dependencies>
+    <dependency>
+      <groupId>org.apache.flink</groupId>
+      <artifactId>flink-runtime</artifactId>
+      <version>${flink.version}</version>
+      <scope>provided</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.flink</groupId>
+      <artifactId>flink-core</artifactId>
+      <version>${flink.version}</version>
+      <scope>provided</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.flink</groupId>
+      <artifactId>flink-core-api</artifactId>
+      <version>${flink.version}</version>
+      <scope>provided</scope>
+    </dependency>
+
+    <dependency>
+      <groupId>io.slatedb</groupId>
+      <artifactId>slatedb-uniffi</artifactId>
+      <version>${slatedb.version}</version>
+    </dependency>
+
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-api</artifactId>
+      <version>1.7.36</version>
+      <scope>provided</scope>
+    </dependency>
+
+    <!-- test-scope: a MiniCluster job needs the streaming API and a runnable client -->
+    <dependency>
+      <groupId>org.apache.flink</groupId>
+      <artifactId>flink-streaming-java</artifactId>
+      <version>${flink.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.flink</groupId>
+      <artifactId>flink-clients</artifactId>
+      <version>${flink.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-simple</artifactId>
+      <version>1.7.36</version>
+      <scope>test</scope>
+    </dependency>
+
+    <!-- test-scope: Table/SQL API for the differential SQL suite (TEST-PLAN.md Phase 0) -->
+    <dependency>
+      <groupId>org.apache.flink</groupId>
+      <artifactId>flink-table-api-java-bridge</artifactId>
+      <version>${flink.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.flink</groupId>
+      <artifactId>flink-table-planner-loader</artifactId>
+      <version>${flink.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.flink</groupId>
+      <artifactId>flink-table-runtime</artifactId>
+      <version>${flink.version}</version>
+      <scope>test</scope>
+    </dependency>
+
+    <!-- test-scope: Flink's own StateBackendTestV2Base (TEST-PLAN.md Phase 3) -->
+    <dependency>
+      <groupId>org.apache.flink</groupId>
+      <artifactId>flink-runtime</artifactId>
+      <version>${flink.version}</version>
+      <type>test-jar</type>
+      <classifier>tests</classifier>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.flink</groupId>
+      <artifactId>flink-test-utils-junit</artifactId>
+      <version>${flink.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <version>5.11.4</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.assertj</groupId>
+      <artifactId>assertj-core</artifactId>
+      <version>3.27.3</version>
+      <scope>test</scope>
+    </dependency>
+
+    <!-- test-scope: RocksDB's own null-sensitive value serialization and canonical-key builder, for
+         the byte-level format vectors (MIGRATION-PLAN.md Phase 1 step 3). MIGRATION-PLAN.md section 6
+         lists this dependency under its own Phase 4, but step 3's map-null-flag vector needs it now,
+         so it moved up. Two native libraries (rocksdbjni, slatedb_uniffi) load in the surefire JVM
+         once this suite runs; MIGRATION-PLAN.md's Traps section covers that. -->
+    <dependency>
+      <groupId>org.apache.flink</groupId>
+      <artifactId>flink-statebackend-rocksdb</artifactId>
+      <version>${flink.version}</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <!--
+        mvn test runs every JUnit suite in this module. The main()-style suites (run-tests.sh) stay
+        outside surefire - they need a MiniCluster and that script's own classpath/native-library
+        setup, not this plugin. COVERAGE-GAP-PLAN.md's phase 1, 3 and 4 harness-based suites join
+        here too, driving a real backend without a MiniCluster (TEST-PLAN.md §7 step 4).
+      -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <version>3.5.4</version>
+        <configuration>
+          <argLine>
+            --enable-native-access=ALL-UNNAMED -Djava.library.path=${project.basedir}/../flink-slatedb-e2e/native
+          </argLine>
+          <!-- Explicit, not just "the main()-only classes have no @Test/@TestTemplate methods so
+               JUnit finds nothing": an explicit include is a build guarantee, an implicit skip is not. -->
+          <includes>
+            <include>**/SlateDbStateBackendV2Test.java</include>
+            <!-- COVERAGE-GAP-PLAN.md Phase 1: the async unit harness and its own smoke test. -->
+            <include>**/SlateDbStateTestBaseSmokeTest.java</include>
+            <!-- COVERAGE-GAP-PLAN.md Phase 2: primitive-semantics suites, one per kind plus isolation. -->
+            <include>**/SlateDbValueStateSemanticsTest.java</include>
+            <include>**/SlateDbMapStateSemanticsTest.java</include>
+            <include>**/SlateDbListStateSemanticsTest.java</include>
+            <include>**/SlateDbReducingStateSemanticsTest.java</include>
+            <include>**/SlateDbAggregatingStateSemanticsTest.java</include>
+            <include>**/SlateDbStateIsolationTest.java</include>
+            <!-- COVERAGE-GAP-PLAN.md Phase 3: hand-built-request executor/DB-operation suite. -->
+            <include>**/SlateDbExecutorOperationTest.java</include>
+            <!-- COVERAGE-GAP-PLAN.md Phase 4: checkpoint notify-callback suite. -->
+            <include>**/SlateDbCheckpointNotificationTest.java</include>
+            <!-- COVERAGE-GAP-PLAN.md Phase 6: TTL breadth. -->
+            <include>**/SlateDbTtlSemanticsTest.java</include>
+            <!-- COVERAGE-GAP-PLAN.md Phase 8: config, factory and key-encoder units. -->
+            <include>**/SlateDbOptionsTest.java</include>
+            <include>**/SlateDbStateBackendFactoryTest.java</include>
+            <include>**/SlateDbKeyEncoderTest.java</include>
+            <!-- MIGRATION-PLAN.md Phase 1: byte-level canonical-format vectors. -->
+            <include>**/SlateDbCanonicalFormatVectorsTest.java</include>
+            <!-- MIGRATION-PLAN.md Phase 4 step 2: RocksDB canonical savepoint into SlateDB, no MiniCluster. -->
+            <include>**/SlateDbCanonicalCrossBackendTest.java</include>
+          </includes>
+        </configuration>
+      </plugin>
+    </plugins>
+  </build>
+</project>

@@ -22,3 +22,7 @@ libinspect/
 
 # Local MCP tooling state (Serena cache, memories, project config)
 .serena/
+
+# Python
+.venv/
+__pycache__/

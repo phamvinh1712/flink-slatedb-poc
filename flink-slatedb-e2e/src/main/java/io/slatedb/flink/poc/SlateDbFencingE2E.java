@@ -8,7 +8,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 /**
- * SINGLE-WRITER FENCING → the error a Flink operator actually catches (§18.9 / RFC 0007).
+ * SINGLE-WRITER FENCING → the error a Flink operator actually catches (§17.9 / RFC 0007).
  *
  * The doc covers the fencing MECHANISM (writer_epoch CAS bump) but the sweep flagged it never shows
  * the ERROR surface. This proves: opening a second writer on the same DB path fences the first, and
@@ -56,7 +56,7 @@ public final class SlateDbFencingE2E {
     }
 
     public static void main(String[] args) throws Exception {
-        System.out.println("=== SINGLE-WRITER FENCING → the Flink-catchable error (§18.9, RFC 0007) ===");
+        System.out.println("=== SINGLE-WRITER FENCING → the Flink-catchable error (§17.9, RFC 0007) ===");
         System.out.println("Runtime Java: " + System.getProperty("java.version"));
 
         Path work = Files.createTempDirectory("flink-slatedb-fence-");

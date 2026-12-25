@@ -1,0 +1,80 @@
+== run A-defaults : access-before-promote=6 promote-limit=3 cache=16mb for 900s
+ Network forst-cache-lab_default Creating 
+ Network forst-cache-lab_default Creating 
+ Volume forst-cache-lab_cache Creating 
+ Volume forst-cache-lab_cache Creating 
+ Volume forst-cache-lab_forstlocal Creating 
+ Volume forst-cache-lab_forstlocal Creating 
+ Volume forst-cache-lab_minio Creating 
+ Volume forst-cache-lab_minio Creating 
+ Volume forst-cache-lab_forstlocal Created 
+ Volume forst-cache-lab_forstlocal Created 
+ Volume forst-cache-lab_cache Created 
+ Volume forst-cache-lab_cache Created 
+ Volume forst-cache-lab_minio Created 
+ Volume forst-cache-lab_minio Created 
+ Network forst-cache-lab_default Created 
+ Network forst-cache-lab_default Created 
+ Container forst-cache-lab-minio-1 Creating 
+ Container forst-cache-lab-minio-1 Created 
+ Container forst-cache-lab-minio-init-1 Creating 
+ Container forst-cache-lab-minio-init-1 Created 
+ Container forst-cache-lab-taskmanager-1 Creating 
+ Container forst-cache-lab-jobmanager-1 Creating 
+ Container forst-cache-lab-jobmanager-1 Created 
+ Container forst-cache-lab-taskmanager-1 Created 
+ Container forst-cache-lab-minio-1 Starting 
+ Container forst-cache-lab-minio-1 Started 
+ Container forst-cache-lab-minio-1 Waiting 
+ Container forst-cache-lab-minio-1 Healthy 
+ Container forst-cache-lab-minio-init-1 Starting 
+ Container forst-cache-lab-minio-init-1 Started 
+ Container forst-cache-lab-minio-init-1 Waiting 
+ Container forst-cache-lab-minio-init-1 Waiting 
+ Container forst-cache-lab-minio-init-1 Exited 
+ Container forst-cache-lab-taskmanager-1 Starting 
+ Container forst-cache-lab-minio-init-1 Exited 
+ Container forst-cache-lab-jobmanager-1 Starting 
+ Container forst-cache-lab-jobmanager-1 Started 
+ Container forst-cache-lab-taskmanager-1 Started 
+cluster up
+>   'fields.payload.length' = '400'
+> )[34;1m[INFO] Execute statement succeeded.[0m
+
+Flink SQL> 
+> CREATE TABLE sink (
+>   k BIGINT,
+>   c BIGINT,
+>   p STRING
+> ) WITH ('connector' = 'blackhole')[34;1m[INFO] Execute statement succeeded.[0m
+
+Flink SQL> 
+> INSERT INTO sink
+> SELECT k, COUNT(*), MAX(payload)[34;1m[INFO] Submitting SQL update statement to the cluster...[0m
+[34;1m[INFO] SQL update statement has been successfully submitted to the cluster:[0m
+Job ID: 4e4b07015fddb0af8a3bd8177dec9bcb
+
+
+Flink SQL> 
+Shutting down the session...
+done.
+ Container forst-cache-lab-jobmanager-1 Running 
+ Container forst-cache-lab-taskmanager-1 Running 
+ Container forst-cache-lab-minio-1 Running 
+ Container forst-cache-lab-watcher-1 Creating 
+ Container forst-cache-lab-watcher-1 Created 
+ Container forst-cache-lab-minio-1 Waiting 
+ Container forst-cache-lab-minio-1 Healthy 
+ Container forst-cache-lab-minio-init-1 Starting 
+ Container forst-cache-lab-minio-init-1 Started 
+ Container forst-cache-lab-minio-init-1 Waiting 
+ Container forst-cache-lab-minio-init-1 Waiting 
+ Container forst-cache-lab-minio-init-1 Exited 
+ Container forst-cache-lab-minio-init-1 Exited 
+ Container forst-cache-lab-watcher-1 Starting 
+ Container forst-cache-lab-watcher-1 Started 
+job submitted, sampling for 900s
+== done, samples in out/A-defaults.csv
+11:57:32,886,15923967,9,224963,55103,121,211,15919871
+11:57:37,891,15923967,9,224963,55103,121,211,15919871
+11:57:42,896,15923967,9,224963,55103,121,211,15919871

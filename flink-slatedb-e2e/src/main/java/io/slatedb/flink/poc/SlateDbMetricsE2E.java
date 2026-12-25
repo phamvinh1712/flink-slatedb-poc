@@ -9,7 +9,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 /**
- * OBSERVABILITY (§18.5 / RFC 0021) — verify SlateDB exposes metrics via a bound MetricsRecorder,
+ * OBSERVABILITY (§17.5 / RFC 0021) — verify SlateDB exposes metrics via a bound MetricsRecorder,
  * and discover the REAL metric names (the doc otherwise quotes RFC 0021, unverified).
  *
  * Installs a DefaultMetricsRecorder on the DB (withMetricsRecorder), does representative work
@@ -46,7 +46,7 @@ public final class SlateDbMetricsE2E {
     }
 
     public static void main(String[] args) throws Exception {
-        System.out.println("=== SlateDB METRICS via DefaultMetricsRecorder (§18.5 / RFC 0021) ===");
+        System.out.println("=== SlateDB METRICS via DefaultMetricsRecorder (§17.5 / RFC 0021) ===");
         System.out.println("Runtime Java: " + System.getProperty("java.version"));
 
         Path work = Files.createTempDirectory("flink-slatedb-metrics-");

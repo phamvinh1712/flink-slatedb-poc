@@ -8,6 +8,8 @@ import org.apache.flink.api.common.restartstrategy.RestartStrategies;
 import org.apache.flink.api.common.state.ListState;
 import org.apache.flink.api.common.state.ListStateDescriptor;
 import org.apache.flink.api.common.typeinfo.Types;
+import org.apache.flink.configuration.CheckpointingOptions;
+import org.apache.flink.configuration.Configuration;
 import org.apache.flink.runtime.jobgraph.JobGraph;
 import org.apache.flink.runtime.jobgraph.SavepointRestoreSettings;
 import org.apache.flink.runtime.minicluster.MiniCluster;
@@ -65,7 +67,7 @@ public final class FlinkRescaleCheckpointE2E {
     }
     static byte[] bytes(String s) { return s.getBytes(StandardCharsets.UTF_8); }
     static int kgOf(String key) { return KeyGroupRangeAssignment.assignToKeyGroup(key, MAXP); }
-    static byte[] slateKey(String key) {                 // §6.1: [kg hi][kg lo][key] big-endian (§18.3)
+    static byte[] slateKey(String key) {                 // §6.1: [kg hi][kg lo][key] big-endian (§17.3)
         int kg = kgOf(key);
         byte[] kb = bytes(key);
         byte[] out = new byte[2 + kb.length];
@@ -104,10 +106,13 @@ public final class FlinkRescaleCheckpointE2E {
 
             // Run1 @ P=2 (fresh) → retained checkpoint
             String cp1 = runToRetainedCheckpoint(mc, 2, null, "run1(P=2, fresh)");
+            printPins("run1");
             // Run2 @ P=4 restored from cp1 (UPSCALE from a CHECKPOINT, not a savepoint)
             String cp2 = runToRetainedCheckpoint(mc, 4, cp1, "run2(P=4, upscale from checkpoint)");
+            printPins("run2");
             // Run3 @ P=1 restored from cp2 (DOWNSCALE from a CHECKPOINT)
             runToRetainedCheckpoint(mc, 1, cp2, "run3(P=1, downscale from checkpoint)");
+            printPins("run3");
 
             int expectedPerKey = 3 * ROUNDS_PER_RUN;   // 9
             Map<String, Long> finalCounts = readFinalCounts();
@@ -142,7 +147,12 @@ public final class FlinkRescaleCheckpointE2E {
         System.out.println("---- " + label + " ----");
         DRAINED.set(0);   // reset per run; source subtasks increment when their emit loop finishes
         PROCESSED.set(0); // reset per run; counting operator increments per element processed
-        StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+        // Default state.checkpoints.num-retained=1 means the moment a NEWER checkpoint completes, Flink
+        // deletes the one awaitNewCheckpoint() just found — a real race, since cancelJob() runs a poll
+        // cycle later, not atomically with the find. Retaining a generous window makes it not matter.
+        Configuration conf = new Configuration();
+        conf.set(CheckpointingOptions.MAX_RETAINED_CHECKPOINTS, 10);
+        StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment(conf);
         env.setParallelism(parallelism);
         env.setMaxParallelism(MAXP);
         env.enableCheckpointing(300);
@@ -232,6 +242,23 @@ public final class FlinkRescaleCheckpointE2E {
         throw new IllegalStateException("no checkpoint > chk-" + minExclusive + " appeared for job " + jobId);
     }
 
+    /** MANUAL-KEYED-FUNCTION-PLAN.md §3a acceptance: print each live shard's named pins, once per run,
+     *  strictly after cancellation — never inside snapshotState (see the comment there). */
+    static void printPins(String label) throws Exception {
+        Path listFile = Path.of(WORK, "live-dbs.txt");
+        if (!Files.exists(listFile)) return;
+        List<String> dbs = new ArrayList<>(new LinkedHashSet<>(Files.readAllLines(listFile)));
+        try (ObjectStore store = ObjectStore.resolve("file:///")) {
+            for (String dbName : dbs) {
+                if (dbName.isBlank()) continue;
+                try (Admin a = new AdminBuilder(dbName, store).build()) {
+                    List<String> pins = await(a.listCheckpoints(null)).stream().map(Checkpoint::name).toList();
+                    System.out.println("  [pins] " + label + " " + shortName(dbName) + " → " + pins);
+                }
+            }
+        }
+    }
+
     static Map<String, Long> readFinalCounts() throws Exception {
         Map<String, Long> counts = new HashMap<>();
         Path listFile = Path.of(WORK, "live-dbs.txt");
@@ -310,7 +337,8 @@ public final class FlinkRescaleCheckpointE2E {
                 }
                 System.out.println("  [restore] p=" + p + " s=" + idx + " kg[" + kgLo + "-" + kgHi + "] ← union " + chosen);
                 if (sources.isEmpty()) {
-                    db = await(new DbBuilder(dbName, store).build());
+                    throw new IllegalStateException("restored subtask " + idx + " kg[" + kgLo + "-" + kgHi
+                            + "] found no SlateDB handle covering its key groups; refusing to open an empty db");
                 } else {
                     Admin a = new AdminBuilder(sources.get(0).path(), store).build();
                     CloneBuilder cb = a.createCloneBuilderFromSource(sources.get(0));
@@ -330,10 +358,24 @@ public final class FlinkRescaleCheckpointE2E {
 
         @Override
         public void snapshotState(FunctionSnapshotContext ctx) throws Exception {
+            int idx = getRuntimeContext().getTaskInfo().getIndexOfThisSubtask();
+            int p = getRuntimeContext().getTaskInfo().getNumberOfParallelSubtasks();
+            // MANUAL-KEYED-FUNCTION-PLAN.md §3a: layout marker before the flush. This layout is one DB
+            // per subtask covering a KeyGroupRange that moves on rescale, so "shardCount"/"shardIndex"
+            // here mean current parallelism / subtask index, not a fixed shard-per-bucket count.
+            await(db.put(SlateDbManualLayoutMarker.KEY, SlateDbManualLayoutMarker.encode(
+                    new SlateDbManualLayoutMarker.Layout(MAXP, p, idx, "kgrange-per-subtask/v1", 0L))));
             await(db.flushWithOptions(new FlushOptions(FlushType.MEM_TABLE)));
-            CheckpointCreateResult cp = await(admin.createDetachedCheckpoint(new CheckpointOptions(null, null, null)));
+            String pinName = "flink-cp-" + ctx.getCheckpointId();
+            CheckpointCreateResult cp = await(admin.createDetachedCheckpoint(new CheckpointOptions(null, null, pinName)));
             handleState.clear();
             handleState.add(dbName + "|" + cp.id() + "|" + kgLo + "|" + kgHi);
+            // No listCheckpoints() here: it grows with the pin count and, on every 300ms checkpoint, was
+            // slow enough to let a second checkpoint complete before awaitNewCheckpoint's pick got used —
+            // Flink's default single-checkpoint retention then pruned it out from under the restore.
+            // Verified once per run instead, after cancellation, via printPins() below.
+            System.out.println("  [snapshot] p=" + p + " s=" + idx + " flinkCp=" + ctx.getCheckpointId()
+                    + " slateCp=" + cp.id() + " pinName=" + pinName);
             synchronized (RescalableCountingFn.class) {
                 Files.write(Path.of(workDir, "live-dbs.txt"),
                         (dbName + System.lineSeparator()).getBytes(StandardCharsets.UTF_8),

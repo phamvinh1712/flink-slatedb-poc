@@ -252,13 +252,19 @@ public final class FlinkSlateDbRecoveryE2E {
 
         @Override
         public void snapshotState(FunctionSnapshotContext ctx) throws Exception {
+            // MANUAL-KEYED-FUNCTION-PLAN.md §3a: layout marker before the flush, so the pin the flush
+            // enables always carries it.
+            await(db.put(SlateDbManualLayoutMarker.KEY, SlateDbManualLayoutMarker.encode(
+                    new SlateDbManualLayoutMarker.Layout(MAX_PARALLELISM, 1, 0, "single-db/v1", 0L))));
             // §6.3: MEMTABLE flush (NOT plain flush(); §16.2) so the manifest captures data, then checkpoint.
             await(db.flushWithOptions(new FlushOptions(FlushType.MEM_TABLE)));
-            CheckpointCreateResult cp = await(admin.createDetachedCheckpoint(new CheckpointOptions(null, null, null)));
+            String pinName = "flink-cp-" + ctx.getCheckpointId();
+            CheckpointCreateResult cp = await(admin.createDetachedCheckpoint(new CheckpointOptions(null, null, pinName)));
             handleState.clear();
             handleState.add(dbName + "|" + cp.id());   // rides inside the Flink checkpoint
+            List<String> pinNames = await(admin.listCheckpoints(null)).stream().map(Checkpoint::name).toList();
             System.out.println("  [snapshot] flinkCp=" + ctx.getCheckpointId() + " processed=" + processed
-                    + " slateCp=" + cp.id());
+                    + " slateCp=" + cp.id() + " pinName=" + pinName + " pins=" + pinNames);
         }
 
         @Override

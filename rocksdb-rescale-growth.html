@@ -1,0 +1,661 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A RocksDB rescale, step by step</title>
+<!--
+  Palette: dataviz reference instance, categorical slots 1 and 2 only.
+  Validated with scripts/validate_palette.js --pairs all, both modes:
+    light "#2a78d6,#eb6834" on #fcfcfb -> ALL PASS (CVD 24.7, normal 33.6, contrast >= 3:1)
+    dark  "#3987e5,#d95926" on #1a1a19 -> ALL PASS (CVD 26.8, normal 31.8, contrast >= 3:1)
+  Uncertain quantities are drawn as a wash + an explicit range label, never as a
+  fabricated point value. Every number is also in the table at the foot.
+-->
+<style>
+  .viz-root {
+    color-scheme: light;
+    --surface-1: #fcfcfb; --page: #f9f9f7;
+    --text-primary: #0b0b0b; --text-secondary: #52514e; --muted: #898781;
+    --grid: #e1e0d9; --baseline: #c3c2b7;
+    --border: rgba(11,11,11,.10); --wash: rgba(11,11,11,.035);
+    --series-1: #2a78d6; --series-2: #eb6834;
+    --s1-wash: rgba(42,120,214,.13); --s2-wash: rgba(235,104,52,.22);
+    --s1-faint: rgba(42,120,214,.10); --s2-faint: rgba(235,104,52,.10);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) .viz-root {
+      color-scheme: dark;
+      --surface-1: #1a1a19; --page: #0d0d0d;
+      --text-primary: #fff; --text-secondary: #c3c2b7; --muted: #898781;
+      --grid: #2c2c2a; --baseline: #383835;
+      --border: rgba(255,255,255,.10); --wash: rgba(255,255,255,.05);
+      --series-1: #3987e5; --series-2: #d95926;
+      --s1-wash: rgba(57,135,229,.18); --s2-wash: rgba(217,89,38,.30);
+      --s1-faint: rgba(57,135,229,.14); --s2-faint: rgba(217,89,38,.14);
+    }
+  }
+  :root[data-theme="dark"] .viz-root {
+    color-scheme: dark;
+    --surface-1: #1a1a19; --page: #0d0d0d;
+    --text-primary: #fff; --text-secondary: #c3c2b7; --muted: #898781;
+    --grid: #2c2c2a; --baseline: #383835;
+    --border: rgba(255,255,255,.10); --wash: rgba(255,255,255,.05);
+    --series-1: #3987e5; --series-2: #d95926;
+    --s1-wash: rgba(57,135,229,.18); --s2-wash: rgba(217,89,38,.30);
+      --s1-faint: rgba(57,135,229,.14); --s2-faint: rgba(217,89,38,.14);
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background: var(--page); color: var(--text-primary);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  .wrap { max-width: 900px; margin: 0 auto; padding: 28px 22px 64px; }
+  header { display: flex; align-items: baseline; justify-content: space-between; gap: 20px; }
+  h1 { font-size: 23px; font-weight: 600; margin: 0; letter-spacing: -.01em; }
+  .sub { margin: 7px 0 0; color: var(--text-secondary); font-size: 14px; }
+  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .87em; }
+
+  button {
+    font: inherit; font-size: 13px; cursor: pointer;
+    background: var(--surface-1); color: var(--text-secondary);
+    border: 1px solid var(--border); border-radius: 999px; padding: 5px 13px;
+  }
+  button:hover { background: var(--wash); }
+  button.primary { color: var(--text-primary); font-weight: 600; }
+  button[aria-pressed="true"] { background: var(--text-primary); color: var(--surface-1); border-color: var(--text-primary); font-weight: 600; }
+  button:disabled { opacity: .35; cursor: default; }
+
+  .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 11px; }
+  .panel { margin-top: 14px; padding: 16px 20px 15px; }
+  .panel h2 { font-size: 13.5px; font-weight: 600; margin: 0; }
+  .panel h2 .q { color: var(--muted); font-weight: 400; }
+  .panel p.cap { font-size: 12.5px; color: var(--text-secondary); margin: 3px 0 14px; }
+
+  /* parallelism picker */
+  .pick { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; margin-top: 18px; font-size: 13.5px; }
+  .pick .k { color: var(--text-secondary); }
+
+  /* counters */
+  .kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 13px; margin-top: 13px; }
+  @media (max-width: 740px) { .kpis { grid-template-columns: 1fr; } }
+  .kpi { padding: 13px 15px 11px; }
+  .kpi .lab { font-size: 12.5px; color: var(--text-secondary); }
+  .kpi .val { font-size: 32px; font-weight: 600; letter-spacing: -.02em; line-height: 1.15; margin-top: 3px; }
+  .kpi .val .u { font-size: 16px; font-weight: 500; color: var(--text-secondary); margin-left: 3px; }
+  .kpi .foot { font-size: 12px; color: var(--muted); min-height: 1.35em; }
+
+  /* key-group stage */
+  .kg { display: grid; grid-template-columns: 150px repeat(8, 1fr); gap: 4px; align-items: center; }
+  @media (max-width: 740px) { .kg { grid-template-columns: 104px repeat(8, 1fr); } }
+  .kg .lab { font-size: 12px; color: var(--text-secondary); text-align: right; padding-right: 9px; line-height: 1.25; }
+  .kg .lab small { display: block; color: var(--muted); font-size: 10.5px; }
+  .kg .tick { font-size: 11px; color: var(--muted); text-align: center; font-variant-numeric: tabular-nums; }
+  .kg .box, .kg .cell {
+    height: 28px; border-radius: 5px; display: flex; align-items: center; justify-content: center;
+    font-size: 11.5px; white-space: nowrap; overflow: hidden;
+  }
+  .kg .box.a { background: var(--s1-wash); box-shadow: inset 0 2px 0 0 var(--series-1); }
+  .kg .box.b { background: var(--s2-wash); box-shadow: inset 0 2px 0 0 var(--series-2); }
+  .kg .box.t { background: var(--wash); border: 1px solid var(--baseline); font-size: 11px; }
+  .kg .rule { grid-column: 1 / -1; height: 1px; background: var(--grid); margin: 9px 0 5px; }
+  .kg .cell { background: var(--series-1); color: #fff; font-weight: 500; }
+  .kg .cell.junk { background: var(--series-2); }
+  .kg .cell .g { font-size: 13px; font-weight: 700; }
+
+  /* animation: opacity, transform and colour only, so nothing reflows mid-tween */
+  .fx { opacity: 0; transform: translateY(-12px) scale(.97); }
+  .fx.on { opacity: 1; transform: none; }
+  .fx.gone { opacity: 0; transform: scale(.55); }
+  @media (prefers-reduced-motion: no-preference) {
+    .fx, .kg .cell {
+      transition: opacity .32s ease, transform .32s cubic-bezier(.2,.7,.3,1), background-color .32s ease;
+    }
+    .bar, .hbar i { transition: height .5s cubic-bezier(.2,.7,.3,1), width .5s cubic-bezier(.2,.7,.3,1), opacity .3s ease; }
+  }
+
+  .legend { display: flex; flex-wrap: wrap; gap: 5px 18px; margin: 16px 0 0; padding: 0; list-style: none;
+            font-size: 12.5px; color: var(--text-secondary); }
+  .legend li { display: flex; align-items: center; gap: 7px; }
+  .legend .sw { width: 11px; height: 11px; border-radius: 3px; flex: none; }
+  .legend .sw.s1 { background: var(--series-1); }
+  .legend .sw.s2 { background: var(--series-2); }
+  .legend .sw.dash { background: var(--s2-faint); border: 1px dashed var(--series-2); }
+  .legend .g { font-weight: 700; color: var(--text-primary); }
+
+  /* narration */
+  .narrate { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; margin-top: 15px; }
+  .narrate .n { flex: 1 1 auto; min-height: 46px; }
+  .narrate .step { font-size: 11.5px; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
+  .narrate .say { font-size: 16px; font-weight: 500; margin-top: 3px; max-width: 56ch; }
+  .ctrl { display: flex; align-items: center; gap: 8px; flex: none; }
+  .dots { display: flex; gap: 6px; margin: 0 3px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--baseline); border: 0; padding: 0; cursor: pointer; }
+  .dot[aria-current="true"] { background: var(--text-primary); }
+
+  /* column chart: per-subtask footprint across parallelism */
+  .plot { position: relative; height: 128px; display: flex; align-items: flex-end; gap: 16px; }
+  .plot .gl { position: absolute; left: 0; right: 0; border-top: 1px solid var(--grid); }
+  .plot .gl b { position: absolute; left: -30px; top: -8px; font-size: 11px; color: var(--muted); font-weight: 400;
+                font-variant-numeric: tabular-nums; }
+  .grp { flex: 1 1 0; display: flex; align-items: flex-end; justify-content: center; gap: 2px; height: 100%; }
+  .grp.dim { opacity: .42; }
+  .bar { width: 20px; border-radius: 4px 4px 0 0; background: var(--series-1); height: 0; position: relative; }
+  .bar.b2 { background: var(--series-2); }
+  .bar em { position: absolute; top: -17px; left: 50%; transform: translateX(-50%);
+            font-style: normal; font-size: 11px; font-weight: 600; white-space: nowrap; }
+  .xaxis { border-top: 1px solid var(--baseline); display: flex; gap: 16px; padding-left: 0; }
+  .xaxis div { flex: 1 1 0; text-align: center; font-size: 11.5px; color: var(--muted); padding-top: 6px; }
+  .xaxis div.sel { color: var(--text-primary); font-weight: 600; }
+  .plotwrap { padding-left: 32px; }
+
+  /* horizontal comparison bars */
+  .rows { display: grid; gap: 13px; }
+  .row { display: grid; grid-template-columns: 214px 1fr; gap: 14px; align-items: center; }
+  @media (max-width: 740px) { .row { grid-template-columns: 1fr; gap: 5px; } }
+  .row .rl { font-size: 12.5px; line-height: 1.35; }
+  .row .rl small { display: block; color: var(--muted); font-size: 11px; }
+  .hbar { display: flex; align-items: center; gap: 3px; height: 19px; }
+  .hbar i { display: block; height: 100%; border-radius: 3px; }
+  .hbar i.own { background: var(--series-1); border-radius: 3px 0 0 3px; }
+  .hbar i.left { background: var(--series-2); }
+  /* an uncertain quantity: a wash bounded by a dashed edge, never a solid value */
+  .hbar i.maybe { background: var(--s2-faint); border: 1px dashed var(--series-2); }
+  .hbar i.up { background: var(--series-1); }
+  .hbar i.tail { background: var(--s2-faint); border: 1px dashed var(--series-2); min-width: 9px; }
+  .hbar span { font-size: 11.5px; color: var(--text-secondary); white-space: nowrap; padding-left: 6px; }
+  .hbar span b { color: var(--text-primary); }
+  .grouplab { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 0 0 2px; }
+  .verdict { font-size: 12.5px; color: var(--text-secondary); margin: 15px 0 0; }
+
+  details { margin-top: 20px; }
+  summary { font-size: 13px; color: var(--text-secondary); cursor: pointer; }
+  details .body { margin-top: 12px; font-size: 12.5px; color: var(--text-secondary); }
+  table { border-collapse: collapse; width: 100%; font-size: 12.5px; margin-bottom: 12px; }
+  th, td { text-align: left; padding: 5px 10px 5px 0; border-bottom: 1px solid var(--grid); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 11.5px; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  details ul { margin: 0; padding-left: 18px; }
+  details li { margin-bottom: 5px; }
+</style>
+</head>
+<body class="viz-root" data-palette="#2a78d6,#eb6834">
+<div class="wrap">
+
+<header>
+  <div>
+    <h1>A RocksDB rescale, step by step</h1>
+    <p class="sub">Eight key groups, 1 GB each, 8 GB of live state. Restored from a parallelism-2 checkpoint.</p>
+  </div>
+  <button id="themeBtn" type="button">Dark</button>
+</header>
+
+<div class="pick">
+  <span class="k">Scale up to</span>
+  <span id="pbtns"></span>
+  <span class="k" id="pnote"></span>
+</div>
+
+<div class="kpis">
+  <div class="card kpi">
+    <div class="lab">Pulled from the object store</div>
+    <div class="val"><span id="kPull">0</span><span class="u">GB</span></div>
+    <div class="foot" id="fPull"></div>
+  </div>
+  <div class="card kpi">
+    <div class="lab">Cluster disk after restore</div>
+    <div class="val"><span id="kDisk">8</span><span class="u">GB</span></div>
+    <div class="foot" id="fDisk"></div>
+  </div>
+  <div class="card kpi">
+    <div class="lab">Next checkpoint uploads</div>
+    <div class="val"><span id="kUp">0.4</span><span class="u">GB</span></div>
+    <div class="foot" id="fUp"></div>
+  </div>
+</div>
+
+<div class="card panel">
+  <div class="kg" id="kg"></div>
+  <ul class="legend">
+    <li><span class="sw s1"></span> keys this subtask owns</li>
+    <li><span class="sw s2"></span> <span class="g">&#10005;</span> keys it does not own, still on disk</li>
+    <li><span class="g">&plus;</span> copied in key by key</li>
+  </ul>
+</div>
+
+<div class="narrate">
+  <div class="n">
+    <div class="step" id="stepName"></div>
+    <div class="say" id="stepSay"></div>
+  </div>
+  <div class="ctrl">
+    <button id="prev" type="button" aria-label="Previous step">&larr;</button>
+    <div class="dots" id="dots" role="tablist" aria-label="Steps"></div>
+    <button id="next" type="button" aria-label="Next step">&rarr;</button>
+    <button id="play" class="primary" type="button">Play</button>
+  </div>
+</div>
+
+<div class="card panel">
+  <h2>Adding TaskManagers does not shrink the per-node footprint</h2>
+  <p class="cap">Each subtask keeps a whole old handle, whatever its own range shrinks to.</p>
+  <div class="plotwrap">
+    <div class="plot" id="plot"></div>
+    <div class="xaxis" id="xaxis"></div>
+  </div>
+  <ul class="legend">
+    <li><span class="sw s1"></span> GB it holds on disk</li>
+    <li><span class="sw s2"></span> GB it owns</li>
+  </ul>
+</div>
+
+<div class="card panel">
+  <h2>The two switches <span class="q">both default to false</span></h2>
+  <p class="cap">Shared scale. All figures are cluster totals.</p>
+  <div class="rows" id="cmp"></div>
+  <ul class="legend" id="cmpLegend">
+    <li><span class="sw s1"></span> keys it owns</li>
+    <li><span class="sw s2"></span> leftovers, definitely still there</li>
+    <li><span class="sw dash"></span> leftovers that may or may not be gone yet</li>
+  </ul>
+  <p class="verdict" id="verdict"></p>
+</div>
+
+<details>
+  <summary>Numbers and sources</summary>
+  <div class="body">
+    <div id="tbl"></div>
+    <p>The multiplier is structural, not an artifact of eight key groups. Each new subtask opens one
+      whole old handle, <code>maxParallelism / oldP</code> key groups of it, while owning
+      <code>maxParallelism / newP</code>. So cluster disk lands near
+      <code>newP / oldP</code> times the live state until something compacts it.</p>
+    <ul>
+      <li>Ranges: <code>computeKeyGroupRangeForOperatorIndex</code>,
+        <span class="mono">KeyGroupRangeAssignment.java:93</span></li>
+      <li>Every overlapping handle downloaded whole, cleaned up only once the restore finishes:
+        <span class="mono">RocksDBIncrementalRestoreOperation.java:340</span>, <span class="mono">:269</span></li>
+      <li>Base DB opened over hard links, so it costs no extra bytes:
+        <span class="mono">RocksDBHandle.java:259</span>. On a separate volume the link fails, Flink
+        copies for real, and it logs why: <span class="mono">:264</span></li>
+      <li>Base DB picked on overlapping key groups, then overlap fraction, first best wins:
+        <span class="mono">RocksDBIncrementalCheckpointUtils.java:477</span>, <span class="mono">:71</span></li>
+      <li>The clip is a range delete, so the bytes stay and a tombstone is added:
+        <span class="mono">:134</span>, <span class="mono">:217</span>.
+        <code>deleteFilesInRanges</code> runs first, and only if you turn it on: <span class="mono">:208</span></li>
+      <li>Leftover key groups from the other handles are copied one key at a time through a write
+        batch: <span class="mono">RocksDBIncrementalRestoreOperation.java:762</span>, <span class="mono">:819</span></li>
+      <li>Upload history survives only when the restored range equals the target exactly
+        (<span class="mono">:389</span>), and resets otherwise (<span class="mono">:193</span>).
+        Reuse is matched by SST file name at
+        <span class="mono">RocksIncrementalSnapshotStrategy.java:422</span>, which is why compaction
+        output has to be uploaded again</li>
+      <li>The compaction after restore is fire-and-forget on the IO executor
+        (<code>CompletableFuture.runAsync</code>, <span class="mono">RocksDBKeyedStateBackendBuilder.java:395</span>).
+        Nothing in production waits for it, so it races the first checkpoint</li>
+      <li>Third switch, also <code>false</code>: <code>use-ingest-db-restore-mode</code> swaps the
+        key-by-key copy for SST import, but only for handles sitting entirely in range
+        (<code>DistributeStateHandlerHelper.tryDistribute</code>, gated on <code>allInRange()</code>).
+        That is the scale-down shape, so it does nothing for the cases above</li>
+      <li><code>execution.state-recovery.claim-mode</code> defaults to <code>NO_CLAIM</code>, which
+        forces a full first checkpoint on its own and leaves the old checkpoint in the bucket:
+        <span class="mono">RecoveryClaimMode.java:36</span></li>
+    </ul>
+  </div>
+</details>
+
+</div>
+
+<script>
+/* theme */
+const root = document.documentElement, tb = document.getElementById('themeBtn');
+const isDark = () => root.getAttribute('data-theme')
+  ? root.getAttribute('data-theme') === 'dark'
+  : matchMedia('(prefers-color-scheme: dark)').matches;
+const syncTb = () => { tb.textContent = isDark() ? 'Light' : 'Dark'; };
+tb.onclick = () => { root.setAttribute('data-theme', isDark() ? 'light' : 'dark'); syncTb(); };
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', syncTb);
+syncTb();
+
+const $ = id => document.getElementById(id);
+function div(cls, html, style) {
+  const d = document.createElement('div');
+  d.className = cls;
+  if (html != null) d.innerHTML = html;
+  if (style) d.style.cssText = style;
+  return d;
+}
+
+/* ── Flink's own key-group arithmetic ──────────────────────── */
+const MAXP = 8, OLDP = 2, GB = 1, LIVE = MAXP * GB;
+const HANDLE = ['A', 'B'];
+
+function ranges(p) {                                  // KeyGroupRangeAssignment.java:93
+  return Array.from({ length: p }, (_, i) => [
+    Math.floor((i * MAXP + p - 1) / p),
+    Math.floor(((i + 1) * MAXP - 1) / p)
+  ]);
+}
+const size = r => r[1] - r[0] + 1;
+const list = r => Array.from({ length: size(r) }, (_, i) => r[0] + i);
+function overlapOf(a, b) {
+  const lo = Math.max(a[0], b[0]), hi = Math.min(a[1], b[1]);
+  return hi < lo ? null : [lo, hi];
+}
+
+/** What each new subtask ends up with, following the restore code path. */
+function plan(newP) {
+  const olds = ranges(OLDP), tgts = ranges(newP);
+  return tgts.map((t, j) => {
+    const over = olds.map((r, i) => ({ i, r, x: overlapOf(r, t) })).filter(o => o.x);
+    // findTheBestStateHandleForInitial: intersect size, then overlap fraction, first best wins
+    let base = over[0];
+    for (const o of over) {
+      const a = [size(o.x), size(o.x) / size(o.r)], b = [size(base.x), size(base.x) / size(base.r)];
+      if (a[0] > b[0] || (a[0] === b[0] && a[1] > b[1])) base = o;
+    }
+    const fromBase = list(base.r);
+    const copied = over.filter(o => o !== base).flatMap(o => list(o.x));
+    const own = list(t);
+    return {
+      j, target: t, base: HANDLE[base.i], fromBase, copied, own,
+      pulled: over.reduce((s, o) => s + size(o.r) * GB, 0),
+      disk: (fromBase.length + copied.length) * GB,
+      straddles: over.length > 1,
+      inherits: over.length === 1 && base.r[0] === t[0] && base.r[1] === t[1]
+    };
+  });
+}
+
+const CHOICES = [2, 3, 4, 6, 8];
+const PLANS = {};
+CHOICES.forEach(p => PLANS[p] = plan(p));
+const totals = p => {
+  const pl = PLANS[p];
+  return {
+    pull: pl.reduce((s, r) => s + r.pulled, 0),
+    disk: pl.reduce((s, r) => s + r.disk, 0),
+    worst: Math.max(...pl.map(r => r.disk)),
+    owns: Math.min(...pl.map(r => r.own.length)) * GB,
+    inherits: pl.every(r => r.inherits)
+  };
+};
+
+/* ── steps ────────────────────────────────────────────────── */
+const STEPS = [
+  { name: 'Before', say: () => `Two subtasks hold ${LIVE} GB. Each checkpoint ships 0.4 GB of it.` },
+  { name: 'New boundaries', say: p => {
+      const n = PLANS[p].filter(r => r.straddles).length;
+      if (p === OLDP) return 'Same parallelism, so every range matches an old one exactly.';
+      return n ? `Parallelism ${p}. ${n === 1 ? 'One subtask straddles' : n + ' subtasks straddle'} two old handles.`
+               : `Parallelism ${p}. Every new range sits inside one old handle.`;
+    } },
+  { name: 'Download', say: p => `Each subtask pulls down every handle it overlaps, whole. ${totals(p).pull} GB.` },
+  { name: 'Clip', say: p => p === OLDP
+      ? 'Ranges match, so the clip finds nothing to delete.'
+      : 'deleteRange marks what they do not own. The bytes stay.' },
+  { name: 'Copy', say: p => PLANS[p].some(r => r.copied.length)
+      ? 'The straddler copies its missing key groups across, one key at a time.'
+      : 'Nothing to copy. Every range came out of a single handle.' },
+  { name: 'Checkpoint', say: p => totals(p).inherits
+      ? 'Ranges matched, so the upload history survives and the checkpoint stays incremental.'
+      : 'A rebuilt DB has no upload history, so all of it goes up.' }
+];
+
+/* ── state ────────────────────────────────────────────────── */
+let newP = 3, step = 0, timer = null;
+const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+
+/* ── parallelism picker ───────────────────────────────────── */
+CHOICES.forEach(p => {
+  const b = document.createElement('button');
+  b.type = 'button'; b.textContent = p;
+  b.style.marginRight = '5px';
+  b.onclick = () => { newP = p; buildStage(); renderAll(); };
+  b.dataset.p = p;
+  $('pbtns').appendChild(b);
+});
+
+/* ── stage ────────────────────────────────────────────────── */
+let rows = [], targetRow = [];
+function buildStage() {
+  const kg = $('kg');
+  kg.innerHTML = ''; rows = []; targetRow = [];
+
+  kg.appendChild(div('lab', 'key group'));
+  for (let i = 0; i < MAXP; i++) kg.appendChild(div('tick', String(i)));
+
+  kg.appendChild(div('lab', `before<br><small>P = ${OLDP}</small>`));
+  ranges(OLDP).forEach((r, i) => kg.appendChild(
+    div('box ' + (i ? 'b' : 'a'), `handle ${HANDLE[i]} &middot; kg ${r[0]}–${r[1]}`,
+      `grid-column: span ${size(r)}`)));
+
+  targetRow.push(div('lab fx', `after<br><small>P = ${newP}</small>`));
+  ranges(newP).forEach((r, i) => targetRow.push(
+    div('box t fx', size(r) > 1 ? `${i} &middot; ${r[0]}–${r[1]}` : String(i),
+      `grid-column: span ${size(r)}`)));
+  targetRow.forEach(n => kg.appendChild(n));
+
+  kg.appendChild(div('rule'));
+
+  rows = PLANS[newP].map(s => {
+    const lab = div('lab fx',
+      `subtask ${s.j}<br><small>base ${s.base} &middot; pulled ${s.pulled} GB</small>`);
+    kg.appendChild(lab);
+    const cells = [];
+    for (let k = 0; k < MAXP; k++) {
+      const inBase = s.fromBase.includes(k), inCopy = s.copied.includes(k);
+      const c = div('cell fx');
+      if (!inBase && !inCopy) c.style.visibility = 'hidden';
+      kg.appendChild(c);
+      cells.push({ node: c, k, inBase, inCopy, owned: s.own.includes(k) });
+    }
+    return { lab, cells };
+  });
+}
+
+/* ── counters ─────────────────────────────────────────────── */
+const tweens = {};
+function setNum(id, to, dp) {
+  const node = $(id), shown = t => t.toFixed(dp).replace(/\.0$/, '');
+  const from = parseFloat(node.textContent) || 0;
+  cancelAnimationFrame(tweens[id]);
+  if (from === to || reduced.matches) { node.textContent = shown(to); return; }
+  const t0 = performance.now(), dur = 480;
+  const tick = now => {
+    const q = Math.min(1, (now - t0) / dur), e = 1 - Math.pow(1 - q, 3);
+    node.textContent = shown(from + (to - from) * e);
+    if (q < 1) tweens[id] = requestAnimationFrame(tick);
+  };
+  tweens[id] = requestAnimationFrame(tick);
+}
+
+/* ── per-subtask footprint across parallelism ─────────────── */
+const PMAX = Math.max(...CHOICES.map(p => totals(p).worst)) + 1;
+function buildPlot() {
+  const plot = $('plot'), xaxis = $('xaxis');
+  plot.innerHTML = ''; xaxis.innerHTML = '';
+  [0, 2, 4, 6].forEach(v => {
+    const g = div('gl', `<b>${v}</b>`);
+    g.style.bottom = (v / PMAX * 100) + '%';
+    plot.appendChild(g);
+  });
+  CHOICES.forEach(p => {
+    const t = totals(p), g = div('grp');
+    g.dataset.p = p;
+    const b1 = div('bar', `<em>${t.worst}</em>`), b2 = div('bar b2', `<em>${t.owns}</em>`);
+    b1.style.height = (t.worst / PMAX * 100) + '%';
+    b2.style.height = (t.owns / PMAX * 100) + '%';
+    g.appendChild(b1); g.appendChild(b2); plot.appendChild(g);
+    xaxis.appendChild(div('', `P = ${p}`));
+  });
+}
+
+/* ── the two switches ─────────────────────────────────────── */
+function buildCmp() {
+  const t = totals(newP), own = LIVE, left = t.disk - own;
+  const scale = Math.max(1, own + left);
+  const pc = v => (v / scale * 100) + '%';
+  const range = `<b>${own} to ${own + left} GB</b>`;
+
+  /* The compaction only rewrites the intervals outside the target range, and
+     almost all of that input is dropped, so its output is small. What it costs
+     is a race: nothing waits for it before the first checkpoint. */
+  const CONFIGS = left === 0 ? [] : [
+    {
+      name: 'both off', sub: 'the shipped default',
+      disk: [['own', own], ['left', left]],
+      diskLab: `<b>${own + left} GB</b>, and it stays`,
+      up: [['up', own + left]],
+      upLab: `<b>${own + left} GB</b> in one checkpoint`
+    },
+    {
+      name: 'rescaling.use-delete-files-in-range', sub: 'inside the clip, before the checkpoint',
+      disk: [['own', own], ['maybe', left]],
+      diskLab: `${range}, by file boundary`,
+      up: [['up', own], ['maybe', left]],
+      upLab: `${range}, settled by then`
+    },
+    {
+      name: 'incremental-restore-async-compact-after-rescale', sub: 'after the restore, nothing waits for it',
+      disk: [['own', own]],
+      diskLab: `<b>${own} GB</b> once it lands`,
+      up: [['up', own], ['maybe', left], ['tail', 0.001]],
+      upLab: `<b>${own}</b> or <b>${own + left} GB</b> on the race, plus a small rewrite`
+    },
+    {
+      name: 'both', sub: 'what to actually set',
+      disk: [['own', own]],
+      diskLab: `<b>${own} GB</b>, whichever wins`,
+      up: [['up', own], ['maybe', left]],
+      upLab: `${range}, and disk lands at ${own} either way`
+    }
+  ];
+
+  const wrap = $('cmp');
+  wrap.innerHTML = '';
+  CONFIGS.forEach(c => {
+    const r = div('row');
+    r.appendChild(div('rl', `<code>${c.name}</code><small>${c.sub}</small>`));
+    const cell = div('');
+    [['on disk', c.disk, c.diskLab], ['uploaded', c.up, c.upLab]].forEach(([g, segs, lab], gi) => {
+      cell.appendChild(div('grouplab', g, gi ? 'margin-top:9px' : ''));
+      const bar = div('hbar');
+      segs.forEach(([k, v]) => {
+        if (!v) return;
+        const seg = document.createElement('i');
+        seg.className = k;
+        seg.style.width = pc(v);
+        bar.appendChild(seg);
+      });
+      const sp = document.createElement('span'); sp.innerHTML = lab; bar.appendChild(sp);
+      cell.appendChild(bar);
+    });
+    r.appendChild(cell);
+    wrap.appendChild(r);
+  });
+
+  $('cmpLegend').style.display = left ? '' : 'none';
+  $('verdict').innerHTML = left
+    ? 'Neither switch saves the full upload. They decide how much of the '
+      + left + ' GB of leftovers is still in the DB when it happens.'
+    : 'Nothing to clean at this parallelism, so neither switch has work to do.';
+}
+
+/* ── render ───────────────────────────────────────────────── */
+function render() {
+  const showTarget = step >= 1, showDisk = step >= 2, clipped = step >= 3, copied = step >= 4;
+  const t = totals(newP), leftover = t.disk - LIVE;
+
+  targetRow.forEach(n => n.classList.toggle('on', showTarget));
+  rows.forEach((r, j) => {
+    r.lab.classList.toggle('on', showDisk);
+    r.cells.forEach(c => {
+      const junk = c.inBase && !c.owned;
+      const live = (c.inBase && showDisk) || (c.inCopy && copied);
+      c.node.classList.toggle('on', live);
+      c.node.classList.toggle('junk', clipped && junk);
+      c.node.innerHTML = clipped && junk ? '<span class="g">&#10005;</span>'
+        : (c.inCopy && !c.inBase ? '<span class="g">&plus;</span>' : 'kg&nbsp;' + c.k);
+    });
+  });
+
+  const pull = showDisk ? t.pull : 0;
+  const preCopy = t.disk - PLANS[newP].reduce((s, r) => s + r.copied.length * GB, 0);
+  const disk = !showDisk ? LIVE : (copied ? t.disk : preCopy);
+  const up = step >= 5 ? (t.inherits ? 0.4 : disk) : 0.4;
+
+  setNum('kPull', pull, 0);
+  setNum('kDisk', disk, 0);
+  setNum('kUp', up, 1);
+  $('fPull').textContent = pull ? `${(pull / LIVE).toFixed(1)}× the ${LIVE} GB checkpoint` : '';
+  $('fDisk').textContent = showDisk
+    ? `${(disk / LIVE).toFixed(2).replace(/0$/, '')}× the ${LIVE} GB of live state`
+    : `holding ${LIVE} GB of live state`;
+  $('fUp').textContent = step < 5 ? 'incremental'
+    : (t.inherits ? 'still incremental' : 'full, leftovers and all');
+
+  $('stepName').textContent = `step ${step + 1} of ${STEPS.length} · ${STEPS[step].name}`;
+  $('stepSay').textContent = STEPS[step].say(newP);
+  [...$('dots').children].forEach((d, i) => d.setAttribute('aria-current', String(i === step)));
+  $('prev').disabled = step === 0;
+  $('next').disabled = step === STEPS.length - 1;
+
+  [...$('pbtns').children].forEach(b => b.setAttribute('aria-pressed', String(+b.dataset.p === newP)));
+  [...$('plot').querySelectorAll('.grp')].forEach(g => g.classList.toggle('dim', +g.dataset.p !== newP));
+  [...$('xaxis').children].forEach((d, i) => d.classList.toggle('sel', CHOICES[i] === newP));
+  $('pnote').textContent = newP === OLDP ? 'no rescale, the control case'
+    : `${leftover} GB of the ${t.disk} GB on disk belongs to somebody else`;
+}
+
+function renderAll() { buildCmp(); render(); }
+
+/* ── controls ─────────────────────────────────────────────── */
+STEPS.forEach((s, i) => {
+  const b = document.createElement('button');
+  b.className = 'dot'; b.type = 'button'; b.title = s.name;
+  b.setAttribute('aria-label', `Step ${i + 1}, ${s.name}`);
+  b.onclick = () => { stop(); step = i; render(); };
+  $('dots').appendChild(b);
+});
+function stop() { clearInterval(timer); timer = null; $('play').textContent = 'Play'; }
+function play() {
+  if (step === STEPS.length - 1) step = 0;
+  $('play').textContent = 'Pause';
+  render();
+  timer = setInterval(() => {
+    if (step === STEPS.length - 1) { stop(); return; }
+    step++; render();
+  }, 2300);
+}
+$('play').onclick = () => timer ? stop() : play();
+$('prev').onclick = () => { stop(); step = Math.max(0, step - 1); render(); };
+$('next').onclick = () => { stop(); step = Math.min(STEPS.length - 1, step + 1); render(); };
+addEventListener('keydown', e => {
+  if (e.key === 'ArrowRight') $('next').click();
+  if (e.key === 'ArrowLeft') $('prev').click();
+});
+
+/* ── table view ───────────────────────────────────────────── */
+$('tbl').innerHTML = `<table><thead><tr>
+  <th>New P</th><th class="num">Pulled</th><th class="num">Cluster disk</th>
+  <th class="num">× live state</th><th class="num">Worst subtask holds</th>
+  <th class="num">it owns</th><th>First checkpoint</th></tr></thead><tbody>` +
+  CHOICES.map(p => {
+    const t = totals(p);
+    return `<tr><td>${p}</td><td class="num">${t.pull}</td><td class="num">${t.disk}</td>` +
+      `<td class="num">${(t.disk / LIVE).toFixed(2)}</td><td class="num">${t.worst}</td>` +
+      `<td class="num">${t.owns}</td><td>${t.inherits ? 'incremental' : 'full, ' + t.disk + ' GB'}</td></tr>`;
+  }).join('') + '</tbody></table><p>All figures in GB, from a 2-subtask, 8 GB checkpoint.</p>';
+
+/* ?p=3&step=4 deep-links a frame */
+const q = new URLSearchParams(location.search);
+if (CHOICES.includes(+q.get('p'))) newP = +q.get('p');
+const qs = parseInt(q.get('step'), 10);
+if (qs >= 1 && qs <= STEPS.length) step = qs - 1;
+
+buildStage(); buildPlot(); renderAll();
+</script>
+</body>
+</html>

@@ -8,7 +8,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 /**
- * NATIVE TTL from Java (§18.6 / RFC 0003) — verifies the correction to §15.3.
+ * NATIVE TTL from Java (§17.6 / RFC 0003) — verifies the correction to §15.3.
  *
  * The design doc originally implied TTL-based background cleanup is blocked because "the compaction
  * filter isn't in the Java binding." That was wrong: SlateDB has a BUILT-IN TTL filter (runs
@@ -39,7 +39,7 @@ public final class SlateDbTtlE2E {
     }
 
     public static void main(String[] args) throws Exception {
-        System.out.println("=== NATIVE TTL from Java (§18.6, RFC 0003) — verify the §15.3 correction ===");
+        System.out.println("=== NATIVE TTL from Java (§17.6, RFC 0003) — verify the §15.3 correction ===");
         System.out.println("Runtime Java: " + System.getProperty("java.version"));
 
         Path work = Files.createTempDirectory("flink-slatedb-ttl-");

@@ -60,11 +60,11 @@ public final class FlinkRescaleSavepointE2E {
     }
     static byte[] bytes(String s) { return s.getBytes(StandardCharsets.UTF_8); }
     static int kgOf(String key) { return KeyGroupRangeAssignment.assignToKeyGroup(key, MAXP); }
-    static byte[] slateKey(String key) {                 // §6.1: [keyGroup hi][keyGroup lo][key], big-endian (§18.3)
+    static byte[] slateKey(String key) {                 // §6.1: [keyGroup hi][keyGroup lo][key], big-endian (§17.3)
         int kg = kgOf(key);
         byte[] kb = bytes(key);
         byte[] out = new byte[2 + kb.length];
-        out[0] = (byte) ((kg >>> 8) & 0xFF);             // BIG-ENDIAN key-group prefix (§18.3)
+        out[0] = (byte) ((kg >>> 8) & 0xFF);             // BIG-ENDIAN key-group prefix (§17.3)
         out[1] = (byte) (kg & 0xFF);
         System.arraycopy(kb, 0, out, 2, kb.length);
         return out;
@@ -102,10 +102,13 @@ public final class FlinkRescaleSavepointE2E {
 
             // ---- Run 1 @ P=2 (fresh) ----
             String sp1 = runAndSavepoint(mc, 2, null, spDir.toString(), "run1(P=2, fresh)");
+            printPins("run1");
             // ---- Run 2 @ P=4 restored from sp1 (UPSCALE via projection/union) ----
             String sp2 = runAndSavepoint(mc, 4, sp1, spDir.toString(), "run2(P=4, upscale)");
+            printPins("run2");
             // ---- Run 3 @ P=1 restored from sp2 (DOWNSCALE via union) ----
             String sp3 = runAndSavepoint(mc, 1, sp2, spDir.toString(), "run3(P=1, downscale)");
+            printPins("run3");
 
             // ---- Verify: total observed increments per key == 3 runs × 3 rounds == 9 ----
             // Each run replays k0..k23 ROUNDS_PER_RUN times; state carries across savepoint+rescale.
@@ -165,6 +168,23 @@ public final class FlinkRescaleSavepointE2E {
                 .get(90, TimeUnit.SECONDS);
         System.out.println("  savepoint @ " + shortName(sp));
         return sp;
+    }
+
+    /** MANUAL-KEYED-FUNCTION-PLAN.md §3a acceptance: print each live shard's named pins, once per run,
+     *  strictly after the job stops — never inside snapshotState (see the comment there). */
+    static void printPins(String label) throws Exception {
+        Path listFile = Path.of(WORK, "live-dbs.txt");
+        if (!Files.exists(listFile)) return;
+        List<String> dbs = new ArrayList<>(new LinkedHashSet<>(Files.readAllLines(listFile)));
+        try (ObjectStore store = ObjectStore.resolve("file:///")) {
+            for (String dbName : dbs) {
+                if (dbName.isBlank()) continue;
+                try (Admin a = new AdminBuilder(dbName, store).build()) {
+                    List<String> pins = await(a.listCheckpoints(null)).stream().map(Checkpoint::name).toList();
+                    System.out.println("  [pins] " + label + " " + shortName(dbName) + " → " + pins);
+                }
+            }
+        }
     }
 
     /** Read the counts from whatever DBs run3 left live (recorded in WORK/live-dbs.txt). */
@@ -262,8 +282,8 @@ public final class FlinkRescaleSavepointE2E {
                 System.out.println("  [restore] p=" + p + " s=" + idx + " kg[" + kgLo + "-" + kgHi + "] "
                         + "← union " + chosen);
                 if (sources.isEmpty()) {
-                    // no overlap (shouldn't happen given ranges cover [0,MAXP)) → fresh db
-                    db = await(new DbBuilder(dbName, store).build());
+                    throw new IllegalStateException("restored subtask " + idx + " kg[" + kgLo + "-" + kgHi
+                            + "] found no SlateDB handle covering its key groups; refusing to open an empty db");
                 } else {
                     Admin a = new AdminBuilder(sources.get(0).path(), store).build();
                     CloneBuilder cb = a.createCloneBuilderFromSource(sources.get(0));
@@ -283,9 +303,21 @@ public final class FlinkRescaleSavepointE2E {
 
         @Override
         public void snapshotState(FunctionSnapshotContext ctx) throws Exception {
+            int idx = getRuntimeContext().getTaskInfo().getIndexOfThisSubtask();
+            int p = getRuntimeContext().getTaskInfo().getNumberOfParallelSubtasks();
+            // MANUAL-KEYED-FUNCTION-PLAN.md §3a: layout marker before the flush. One DB per subtask over a
+            // KeyGroupRange that moves on rescale, so shardCount/shardIndex track parallelism/subtask index.
+            await(db.put(SlateDbManualLayoutMarker.KEY, SlateDbManualLayoutMarker.encode(
+                    new SlateDbManualLayoutMarker.Layout(MAXP, p, idx, "kgrange-per-subtask/v1", 0L))));
             // §6.3 + union rule: MEMTABLE flush so all data is in L0/manifest (union can't merge WAL), then cp.
             await(db.flushWithOptions(new FlushOptions(FlushType.MEM_TABLE)));
-            CheckpointCreateResult cp = await(admin.createDetachedCheckpoint(new CheckpointOptions(null, null, null)));
+            String pinName = "flink-cp-" + ctx.getCheckpointId();
+            CheckpointCreateResult cp = await(admin.createDetachedCheckpoint(new CheckpointOptions(null, null, pinName)));
+            // No listCheckpoints() here: FlinkRescaleCheckpointE2E hit a restore race because that call
+            // grows with the pin count and was slow enough, on every checkpoint, to shift completion
+            // timing. Verified once per run instead, after the job stops, via printPins() below.
+            System.out.println("  [snapshot] p=" + p + " s=" + idx + " flinkCp=" + ctx.getCheckpointId()
+                    + " slateCp=" + cp.id() + " pinName=" + pinName);
             // Each subtask contributes ITS handle; union list state gathers all of them for the next restore.
             handleState.clear();
             handleState.add(dbName + "|" + cp.id() + "|" + kgLo + "|" + kgHi);

@@ -1,0 +1,2 @@
+apache-flink==2.3.0
+slatedb==0.14.1
