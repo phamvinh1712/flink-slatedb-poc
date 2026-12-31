@@ -25,7 +25,7 @@ class SlateDbStateBackendFactoryTest {
         conf.setString(SlateDbOptions.ROOT_PATH.key(), "some/root");
         conf.setString(SlateDbOptions.COMPRESSION_CODEC.key(), "None");
         conf.set(SlateDbOptions.MAX_IN_FLIGHT_READS, 64);
-        conf.set(SlateDbOptions.CHECKPOINT_LIFETIME, Duration.ofMinutes(5));
+        conf.set(SlateDbOptions.CHECKPOINT_LIFETIME, Duration.ofHours(2));
         conf.set(SlateDbOptions.CHECKPOINT_REFRESH_FRACTION, 0.5);
         conf.set(SlateDbOptions.CHECKPOINT_SWEEP_ORPHANS, false);
 

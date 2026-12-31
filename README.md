@@ -1157,7 +1157,7 @@ The GC sweeps are the wrong knob to tune for cost, at 0.1 req/s total. What matt
 `garbage_collector_options` is `min_age` (300 s on every sweep): it is the safety window
 that keeps a concurrent reader, a clone in progress, or a bootstrap discovery from having
 files deleted out from under it, so treat 300 s as a floor, and note the config's own
-examples run it at 86400 s. Do not expect `min_age` or the sweep intervals to speed up
+examples run it at 86400 s. The backend rejects a `min_age` below 300 s in `configure()`. Do not expect `min_age` or the sweep intervals to speed up
 space reclamation either: §16.13 measured that deletion waits on the compactor's own
 hardcoded 900 s checkpoint, not on `min_age`. The one cell where the arithmetic is worth
 knowing is Profile D, where that 15-minute hold means about 40 GB of orphaned SSTs per DB
@@ -1187,9 +1187,8 @@ Profile-invariant, so they get sentences instead of columns:
 
 - **Never set `default_ttl` on the backend route.** It is unset by default and must stay
   that way: SlateDB would expire Flink's state underneath the backend, silently, while
-  Flink's own TTL lives above it in `TtlStateFactory`. The settings passthrough will
-  happily forward `settings.default_ttl`, and nothing validates against it. This is a
-  correctness rule, not tuning.
+  Flink's own TTL lives above it in `TtlStateFactory`. The backend rejects
+  `settings.default_ttl` in `configure()`. This is a correctness rule, not tuning.
 - `manifest_update_timeout` (300 s, top-level and compactor): leave both. They bound how
   long a CAS retries before giving up; no cell benefits from moving them.
 - Block cache: 512 MiB per DB by default (`DEFAULT_BLOCK_CACHE_CAPACITY`, §9.1). The
@@ -2176,7 +2175,7 @@ All of it is validated in `configure()`, on the JobManager, by building a `Setti
 
 **The checkpoint lifetime.** A retained Flink checkpoint has no expiry. A SlateDB detached checkpoint with a finite lifetime does. Let the second go and the first points at nothing, which shows up as a failed restore weeks later. `refreshCheckpoints` pushes every `flink-cp-*` pin's expiry forward by a full lifetime, and `Admin.refreshCheckpoint(id, null)` makes one unbounded.
 
-⚠️ **Keep a finite lifetime at 1 hour or more.** The module started with shorter lifetimes, and they raced the Flink checkpoint interval: SlateDB GC deleted a checkpoint that Flink still considered restorable. The module now enforces a 1-hour floor and defaults to 7 days. An expired pin does not break a restore by itself, because GC deletes files only when it runs, but nothing protects the files after that.
+⚠️ **Keep a finite lifetime at 1 hour or more.** The module started with shorter lifetimes, and they raced the Flink checkpoint interval: SlateDB GC deleted a checkpoint that Flink still considered restorable. The module now enforces a 1-hour floor and defaults to 7 days. This backend rejects a finite `checkpoint.lifetime` below 1 hour in `configure()`. An expired pin does not break a restore by itself, because GC deletes files only when it runs, but nothing protects the files after that.
 
 It runs from `notifyCheckpointComplete` rather than from a timer. That callback is the one that says a checkpoint is retained, which is what makes its lifetime matter, and a daemon thread per subtask would need a shutdown handshake against `close()`. A rate limit keeps it from being a manifest write per barrier: `checkpoint.refresh-fraction` of the lifetime has to pass first, a third by default, so two refreshes can be missed before anything expires. The case a timer would cover and this does not is a job that stops checkpointing for longer than its lifetime. That includes a job that is simply stopped. Its restore still works until GC or a generation sweep deletes the files, which is what went wrong in §16.26.
 

@@ -86,7 +86,7 @@ public class SlateDbStateBackendLoadTest {
         tuned.set(SlateDbOptions.ROOT_PATH, "jobs/wordcount");
         tuned.set(SlateDbOptions.COMPRESSION_CODEC, "Lz4");
         tuned.set(SlateDbOptions.MAX_IN_FLIGHT_READS, 64);
-        tuned.set(SlateDbOptions.CHECKPOINT_LIFETIME, Duration.ofMinutes(30));
+        tuned.set(SlateDbOptions.CHECKPOINT_LIFETIME, Duration.ofHours(2));
         SlateDbStateBackend configured = fresh.configure(tuned, ClassLoader.getSystemClassLoader());
 
         check("configure() applies every option",
@@ -94,7 +94,7 @@ public class SlateDbStateBackendLoadTest {
                         && "jobs/wordcount".equals(configured.getRootPath())
                         && "Lz4".equals(configured.getCompressionCodec())
                         && configured.getMaxInFlightReads() == 64
-                        && configured.getCheckpointLifetimeMs() == 1_800_000L,
+                        && configured.getCheckpointLifetimeMs() == 7_200_000L,
                 configured.toString());
         check("configure() leaves the original alone",
                 fresh.getObjectStoreUri() == null && fresh.getMaxInFlightReads() == 256,

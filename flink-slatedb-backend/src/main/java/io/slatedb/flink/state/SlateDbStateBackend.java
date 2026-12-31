@@ -35,6 +35,8 @@ public class SlateDbStateBackend implements ConfigurableStateBackend {
 
     static final String IDENTIFIER = "slatedb";
 
+    private static final Duration MIN_FINITE_CHECKPOINT_LIFETIME = Duration.ofHours(1);
+
     /** Object-store URI. Null until {@link #configure} fills it in from job config. */
     @Nullable private final String objectStoreUri;
 
@@ -118,6 +120,17 @@ public class SlateDbStateBackend implements ConfigurableStateBackend {
         if (this.checkpointLifetimeMs < 0) {
             throw new IllegalConfigurationException(
                     SlateDbOptions.CHECKPOINT_LIFETIME.key() + " must not be negative");
+        }
+        if (this.checkpointLifetimeMs > 0
+                && this.checkpointLifetimeMs < MIN_FINITE_CHECKPOINT_LIFETIME.toMillis()) {
+            throw new IllegalConfigurationException(
+                    SlateDbOptions.CHECKPOINT_LIFETIME.key()
+                            + " is "
+                            + this.checkpointLifetimeMs
+                            + " ms. A finite lifetime must be at least "
+                            + MIN_FINITE_CHECKPOINT_LIFETIME.toHours()
+                            + " hour, or a pin can expire between two checkpoints and garbage "
+                            + "collection deletes a checkpoint that Flink still retains.");
         }
         if (this.checkpointRefreshFraction <= 0 || this.checkpointRefreshFraction >= 1) {
             // At or above 1 the refresh never fires before expiry, the leak this option prevents; at or

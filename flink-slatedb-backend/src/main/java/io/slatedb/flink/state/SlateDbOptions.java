@@ -54,8 +54,8 @@ public class SlateDbOptions {
                     .defaultValue(Duration.ZERO)
                     .withDescription(
                             "Lifetime of each SlateDB detached checkpoint. ZERO = unbounded. A finite "
-                                    + "value needs the refresh daemon running or retained Flink "
-                                    + "checkpoints go stale.");
+                                    + "value must be at least 1 hour, and needs the refresh daemon "
+                                    + "running or retained Flink checkpoints go stale.");
 
     /**
      * How often to push each pinned checkpoint's expiry forward, as a fraction of

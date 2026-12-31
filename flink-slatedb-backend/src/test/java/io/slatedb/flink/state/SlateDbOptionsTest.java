@@ -42,7 +42,7 @@ class SlateDbOptionsTest {
         conf.setString(SlateDbOptions.ROOT_PATH.key(), "some/root");
         conf.setString(SlateDbOptions.COMPRESSION_CODEC.key(), "None");
         conf.set(SlateDbOptions.MAX_IN_FLIGHT_READS, 64);
-        conf.set(SlateDbOptions.CHECKPOINT_LIFETIME, Duration.ofMinutes(5));
+        conf.set(SlateDbOptions.CHECKPOINT_LIFETIME, Duration.ofHours(2));
         conf.set(SlateDbOptions.CHECKPOINT_REFRESH_FRACTION, 0.5);
         conf.set(SlateDbOptions.CHECKPOINT_SWEEP_ORPHANS, false);
         conf.set(SlateDbOptions.HEAP_TIMERS, true);
@@ -53,7 +53,7 @@ class SlateDbOptionsTest {
         assertThat(backend.getRootPath()).isEqualTo("some/root");
         assertThat(backend.getCompressionCodec()).isEqualTo("None");
         assertThat(backend.getMaxInFlightReads()).isEqualTo(64);
-        assertThat(backend.getCheckpointLifetimeMs()).isEqualTo(Duration.ofMinutes(5).toMillis());
+        assertThat(backend.getCheckpointLifetimeMs()).isEqualTo(Duration.ofHours(2).toMillis());
         assertThat(backend.getCheckpointRefreshFraction()).isEqualTo(0.5);
         assertThat(backend.isSweepOrphanedCheckpoints()).isFalse();
     }
@@ -190,6 +190,42 @@ class SlateDbOptionsTest {
                 .hasMessageContaining("this_key_does_not_exist");
     }
 
+    private void assertRejected(String key, String value) {
+        Configuration conf = new Configuration();
+        conf.setString(key, value);
+        assertThatThrownBy(() -> new SlateDbStateBackend().configure(conf, getClass().getClassLoader()))
+                .isInstanceOf(IllegalConfigurationException.class)
+                .hasMessageContaining(key);
+    }
+
+    @Test
+    void settingsDefaultTtlIsRejectedBecauseItExpiresStateUnderFlink() {
+        assertRejected(SlateDbOptions.SETTINGS_PREFIX + "default_ttl", "60000");
+    }
+
+    @Test
+    void gcMinAgeBelowTheSafetyWindowIsRejectedOnEveryPath() {
+        assertRejected(
+                SlateDbOptions.SETTINGS_PREFIX + "garbage_collector_options.manifest_options.min_age",
+                "\"299s\"");
+        assertRejected(
+                SlateDbOptions.SETTINGS_PREFIX + "garbage_collector_options.wal_options",
+                "{\"interval\":\"60s\",\"min_age\":\"500ms\",\"dry_run\":false}");
+    }
+
+    @Test
+    void raisedGcMinAgeAndDisabledGcAreAccepted() {
+        Configuration raised = new Configuration();
+        raised.setString(
+                SlateDbOptions.SETTINGS_PREFIX + "garbage_collector_options.manifest_options.min_age",
+                "\"86400s\"");
+        new SlateDbStateBackend().configure(raised, getClass().getClassLoader());
+
+        Configuration disabled = new Configuration();
+        disabled.setString(SlateDbOptions.SETTINGS_PREFIX + "garbage_collector_options", "null");
+        new SlateDbStateBackend().configure(disabled, getClass().getClassLoader());
+    }
+
     // ==================================================================================
     // Cluster-config-then-job-config merge (configure() called twice).
     // ==================================================================================
@@ -233,6 +269,11 @@ class SlateDbOptionsTest {
         conf.setString(SlateDbOptions.CHECKPOINT_LIFETIME.key(), "-1 s");
         assertThatThrownBy(() -> new SlateDbStateBackend().configure(conf, getClass().getClassLoader()))
                 .isInstanceOf(Exception.class);
+    }
+
+    @Test
+    void finiteCheckpointLifetimeBelowOneHourIsRejectedBeforeAnyDbOpens() {
+        assertRejected(SlateDbOptions.CHECKPOINT_LIFETIME.key(), "59 min");
     }
 
     @Test

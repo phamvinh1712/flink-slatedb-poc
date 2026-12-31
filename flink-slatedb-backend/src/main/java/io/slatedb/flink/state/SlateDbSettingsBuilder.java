@@ -11,6 +11,8 @@ import org.slf4j.LoggerFactory;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Turns {@code state.backend.slatedb.settings.*} entries into a SlateDB {@link Settings}. SlateDB has
@@ -24,6 +26,12 @@ import java.util.TreeMap;
 final class SlateDbSettingsBuilder {
 
     private static final Logger LOG = LoggerFactory.getLogger(SlateDbSettingsBuilder.class);
+
+    private static final String DEFAULT_TTL = "default_ttl";
+
+    private static final long GC_MIN_AGE_FLOOR_SECONDS = 300;
+
+    private static final Pattern MIN_AGE = Pattern.compile("\"min_age\":\"(?:(\\d+)s)?[^\"]*\"");
 
     private SlateDbSettingsBuilder() {}
 
@@ -51,6 +59,13 @@ final class SlateDbSettingsBuilder {
      * @return a fresh {@code Settings}, which the caller owns and must close
      */
     static Settings build(String compressionCodec, Map<String, String> passthrough) {
+        if (passthrough.containsKey(DEFAULT_TTL)) {
+            throw new IllegalConfigurationException(
+                    SlateDbOptions.SETTINGS_PREFIX
+                            + DEFAULT_TTL
+                            + " is not supported: SlateDB would expire rows that Flink still "
+                            + "expects to read. Set the TTL on the state descriptor instead.");
+        }
         Settings settings = Settings._default();
         try {
             if (!"None".equalsIgnoreCase(compressionCodec)) {
@@ -69,6 +84,7 @@ final class SlateDbSettingsBuilder {
                         entry.getKey(),
                         entry.getValue());
             }
+            rejectGcMinAgeBelowFloor(settings, passthrough);
         } catch (Throwable t) {
             settings.close();
             throw t;
@@ -117,6 +133,26 @@ final class SlateDbSettingsBuilder {
                             + "identical to the current one. The settings SlateDB has are the field "
                             + "names in Settings.toJsonString(), and a nested one is reached with a dot "
                             + "(compactor_options.poll_interval).");
+        }
+    }
+
+    private static void rejectGcMinAgeBelowFloor(Settings settings, Map<String, String> passthrough) {
+        Matcher minAge = MIN_AGE.matcher(json(settings));
+        while (minAge.find()) {
+            long seconds = minAge.group(1) == null ? 0 : Long.parseLong(minAge.group(1));
+            if (seconds < GC_MIN_AGE_FLOOR_SECONDS) {
+                throw new IllegalConfigurationException(
+                        passthrough.keySet().stream()
+                                        .filter(key -> key.startsWith("garbage_collector_options"))
+                                        .map(key -> SlateDbOptions.SETTINGS_PREFIX + key)
+                                        .toList()
+                                + " set a garbage collector min_age of "
+                                + minAge.group()
+                                + ", below the "
+                                + GC_MIN_AGE_FLOOR_SECONDS
+                                + " s floor. min_age keeps files that a restore clone is still "
+                                + "reading from being deleted.");
+            }
         }
     }
 
