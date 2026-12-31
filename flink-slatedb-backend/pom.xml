@@ -194,6 +194,7 @@
             <include>**/SlateDbCanonicalFormatVectorsTest.java</include>
             <!-- MIGRATION-PLAN.md Phase 4 step 2: RocksDB canonical savepoint into SlateDB, no MiniCluster. -->
             <include>**/SlateDbCanonicalCrossBackendTest.java</include>
+            <include>**/SlateDbFuturesTest.java</include>
           </includes>
         </configuration>
       </plugin>

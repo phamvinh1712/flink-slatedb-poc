@@ -26,6 +26,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.EnumSet;
@@ -66,6 +67,8 @@ final class SlateDbCanonicalImporter {
     private static final Logger LOG = LoggerFactory.getLogger(SlateDbCanonicalImporter.class);
 
     private static final Executor CALLBACKS = SlateDbCallbackPool.executor();
+
+    private static final Duration ADMIN_TIMEOUT = Duration.ofMinutes(5);
 
     /**
      * Durability off: {@link #importRows} flushes explicitly once after the last batch, so a durable
@@ -278,7 +281,8 @@ final class SlateDbCanonicalImporter {
                                         batchedBytes += slateKey.length + value.length;
                                         imported++;
                                         if (batched >= BATCH_ENTRIES || batchedBytes >= BATCH_BYTES) {
-                                            db.writeWithOptions(batch, NON_DURABLE, CALLBACKS).get();
+                                            SlateDbFutures.await(
+                                                    db.writeWithOptions(batch, NON_DURABLE, CALLBACKS), ADMIN_TIMEOUT);
                                             batch.close();
                                             batch = new WriteBatch();
                                             batched = 0;
@@ -292,14 +296,16 @@ final class SlateDbCanonicalImporter {
                 }
             }
             if (batched > 0) {
-                db.writeWithOptions(batch, NON_DURABLE, CALLBACKS).get();
+                SlateDbFutures.await(
+                        db.writeWithOptions(batch, NON_DURABLE, CALLBACKS), ADMIN_TIMEOUT);
             }
         } finally {
             batch.close();
         }
 
         if (imported > 0) {
-            db.flushWithOptions(new FlushOptions(FlushType.MEM_TABLE), CALLBACKS).get();
+            SlateDbFutures.await(
+                    db.flushWithOptions(new FlushOptions(FlushType.MEM_TABLE), CALLBACKS), ADMIN_TIMEOUT);
         }
         return imported;
     }
