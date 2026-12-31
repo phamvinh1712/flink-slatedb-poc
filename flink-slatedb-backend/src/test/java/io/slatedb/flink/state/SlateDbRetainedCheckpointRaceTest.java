@@ -57,7 +57,7 @@ import java.util.stream.Stream;
  *
  * <pre>
  * mvn -q test-compile
- * java --enable-native-access=ALL-UNNAMED -Djava.library.path=../flink-slatedb-e2e/native \
+ * java --enable-native-access=ALL-UNNAMED -Djava.library.path=native \
  *      -cp "target/classes:target/test-classes:$(cat cp.txt)" \
  *      io.slatedb.flink.state.SlateDbRetainedCheckpointRaceTest
  * </pre>
@@ -69,7 +69,7 @@ public class SlateDbRetainedCheckpointRaceTest {
     // (SlateDbSqlRestoreTest's leg 3 shape) instead of a single-source clone, so cycling through
     // all three keeps hitting the merge path instead of only ever cloning from one source.
     private static final int[] PARALLELISM_CYCLE = {2, 4, 1};
-    private static final long ROWS_PER_ITERATION = 800;
+    private static final long ROWS_PER_ITERATION = 1_000_000_000L;
     private static final int KEYS_PER_ITERATION = 200;
 
     /**

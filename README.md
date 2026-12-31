@@ -942,7 +942,7 @@ There is a separate cost. With the default `await_durable=true`, each write bloc
 | `max_wal_flushes_before_l0_flush` | 4096 | Force a freeze after this many WAL flushes |
 | `l0_flush_parallelism` | 4 | The number of parallel memtable-to-L0 flushers |
 | `flush_interval` | 100 ms | How often the WAL flushes to the object store. Irrelevant once the WAL is off |
-| `wal_enabled` | true | **Turn it off on the backend route** (§6.3): durability comes from the barrier's memtable flush, and Flink replay rewrites anything lost before it. Off kills the WAL PUT stream (10/s/DB under load) and the WAL GC sweep. Not this backend's shipped default yet; set `state.backend.slatedb.settings.wal_enabled: false`. Keep it on for the manual and PyFlink routes, whose `await_durable=true` writes need it |
+| `wal_enabled` | true | **Turn it off on the backend route** (§6.3): durability comes from the barrier's memtable flush, and Flink replay rewrites anything lost before it. Off kills the WAL PUT stream (10/s/DB under load) and the WAL GC sweep. The backend sets it off and rejects `state.backend.slatedb.settings.wal_enabled`, because SlateDB 0.18.1 refuses a clone with a key range from a database with a WAL. Keep it on for the manual and PyFlink routes, whose `await_durable=true` writes need it |
 
 `CompactorOptions::default()`:
 
@@ -2208,8 +2208,11 @@ cd flink-slatedb-backend
 export JAVA_HOME=~/.sdkman/candidates/java/25.0.3-tem
 mvn -q test-compile
 mvn -q dependency:build-classpath -Dmdep.outputFile=cp.txt
+mkdir -p native && (cd native && unzip -oj \
+  ~/.m2/repository/io/slatedb/slatedb-uniffi/0.18.1/slatedb-uniffi-0.18.1.jar \
+  'darwin-aarch64/libslatedb_uniffi.dylib')
 "$JAVA_HOME/bin/java" --enable-native-access=ALL-UNNAMED \
-  -Djava.library.path=../flink-slatedb-e2e/native \
+  -Djava.library.path=native \
   -cp "target/classes:target/test-classes:$(cat cp.txt)" \
   io.slatedb.flink.state.SlateDbCheckpointLifecycleTest
 # also: SlateDbStateBackendLoadTest, SlateDbBackendJobTest,

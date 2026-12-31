@@ -51,7 +51,7 @@ class SlateDbStateExecutor implements StateExecutor {
     private static final Logger LOG = LoggerFactory.getLogger(SlateDbStateExecutor.class);
 
     /** Deferred durability. The checkpoint flush is what makes writes survive a crash. */
-    private static final WriteOptions NON_DURABLE = new WriteOptions(false);
+    private static final WriteOptions NON_DURABLE = new WriteOptions(0L);
 
     /** Unbounded range for a prefix scan: {@code KeyRange} needs all four fields, and null means unbounded. */
     private static final KeyRange WHOLE_KEYSPACE = new KeyRange(null, false, null, false);
@@ -462,6 +462,7 @@ class SlateDbStateExecutor implements StateExecutor {
                                 failAll(batch.writes, err);
                                 throw new CompletionException(err);
                             }
+                            handle.close();
                             completeAll(batch.writes);
                             return (Void) null;
                         },

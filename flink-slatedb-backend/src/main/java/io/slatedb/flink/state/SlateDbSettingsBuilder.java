@@ -29,6 +29,8 @@ final class SlateDbSettingsBuilder {
 
     private static final String DEFAULT_TTL = "default_ttl";
 
+    private static final String WAL_ENABLED = "wal_enabled";
+
     private static final long GC_MIN_AGE_FLOOR_SECONDS = 300;
 
     private static final Pattern MIN_AGE = Pattern.compile("\"min_age\":\"(?:(\\d+)s)?[^\"]*\"");
@@ -66,8 +68,17 @@ final class SlateDbSettingsBuilder {
                             + " is not supported: SlateDB would expire rows that Flink still "
                             + "expects to read. Set the TTL on the state descriptor instead.");
         }
+        if (passthrough.containsKey(WAL_ENABLED)) {
+            throw new IllegalConfigurationException(
+                    SlateDbOptions.SETTINGS_PREFIX
+                            + WAL_ENABLED
+                            + " is not supported: the backend runs with the WAL off, because a "
+                            + "restore clones with a key range and SlateDB refuses that on a "
+                            + "database with a WAL.");
+        }
         Settings settings = Settings._default();
         try {
+            apply(settings, WAL_ENABLED, WAL_ENABLED, "false");
             if (!"None".equalsIgnoreCase(compressionCodec)) {
                 // The setter takes JSON, and the codec goes through serde on the PascalCase enum, so the
                 // value has to arrive quoted. §16.22 pinned this down: "zstd" is rejected, "Zstd" is not.

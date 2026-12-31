@@ -366,7 +366,7 @@ Log the result at INFO, one line, greppable: `Bootstrap-restored <kgRange> from
   should keep the same query text and compiled plan between A and B.
 - Build/run mechanics: regenerate `cp.txt` after any pom change
   (`mvn -q dependency:build-classpath -Dmdep.outputFile=cp.txt`); run mains with
-  `--enable-native-access=ALL-UNNAMED -Djava.library.path=../flink-slatedb-e2e/native`;
+  `--enable-native-access=ALL-UNNAMED -Djava.library.path=native`;
   copy the `file:///` store uri and root-path idiom from an existing test instead of
   deriving it (TEST-PLAN.md §3 has the wording); quote `=`-carrying args in zsh; a
   dyld `UnsatisfiedLinkError` right after another JVM exit is transient, retry once.

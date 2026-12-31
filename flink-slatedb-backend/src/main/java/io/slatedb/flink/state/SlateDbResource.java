@@ -23,6 +23,7 @@ import io.slatedb.uniffi.FlushType;
 import io.slatedb.uniffi.KeyRange;
 import io.slatedb.uniffi.KeyValue;
 import io.slatedb.uniffi.ObjectStore;
+import io.slatedb.uniffi.ReaderMode;
 import io.slatedb.uniffi.Settings;
 import io.slatedb.uniffi.WriteBatch;
 import io.slatedb.uniffi.WriteOptions;
@@ -63,7 +64,7 @@ class SlateDbResource implements Closeable {
      * Durability off for the restore copy: each batch is flushed explicitly afterward, so a durable
      * write here would just be a second wait on the same flush.
      */
-    private static final WriteOptions NON_DURABLE = new WriteOptions(false);
+    private static final WriteOptions NON_DURABLE = new WriteOptions(0L);
 
     /** How many entries one restore-copy batch holds before it is committed. */
     private static final int COPY_BATCH_ENTRIES = 1_000;
@@ -582,7 +583,7 @@ class SlateDbResource implements Closeable {
         long copied = 0;
         long untranslated = 0;
         try (DbReaderBuilder readerBuilder = new DbReaderBuilder(source.dbPath(), readStore)) {
-            readerBuilder.withCheckpointId(source.slateCheckpointId());
+            readerBuilder.withReaderMode(new ReaderMode.Checkpoint(source.slateCheckpointId()));
             DbReader reader = await(readerBuilder.build(CALLBACKS));
             try {
                 DbIterator iterator = await(reader.scan(range, CALLBACKS));
@@ -607,7 +608,7 @@ class SlateDbResource implements Closeable {
                             copied++;
                             if (batched >= COPY_BATCH_ENTRIES || batchedBytes >= COPY_BATCH_BYTES) {
                                 // A batch is single-use, so committing one means starting another.
-                                await(db.writeWithOptions(batch, NON_DURABLE, CALLBACKS));
+                                await(db.writeWithOptions(batch, NON_DURABLE, CALLBACKS)).close();
                                 batch.close();
                                 batch = new WriteBatch();
                                 batched = 0;
@@ -615,7 +616,7 @@ class SlateDbResource implements Closeable {
                             }
                         }
                         if (batched > 0) {
-                            await(db.writeWithOptions(batch, NON_DURABLE, CALLBACKS));
+                            await(db.writeWithOptions(batch, NON_DURABLE, CALLBACKS)).close();
                         }
                     } finally {
                         batch.close();

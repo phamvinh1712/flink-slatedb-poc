@@ -75,7 +75,7 @@ final class SlateDbCanonicalImporter {
      * write here would just be a second wait on the same flush. Matches {@link SlateDbResource}'s own
      * restore-copy path.
      */
-    private static final WriteOptions NON_DURABLE = new WriteOptions(false);
+    private static final WriteOptions NON_DURABLE = new WriteOptions(0L);
 
     private static final int BATCH_ENTRIES = 4_000;
     private static final long BATCH_BYTES = 4L << 20;
@@ -282,7 +282,8 @@ final class SlateDbCanonicalImporter {
                                         imported++;
                                         if (batched >= BATCH_ENTRIES || batchedBytes >= BATCH_BYTES) {
                                             SlateDbFutures.await(
-                                                    db.writeWithOptions(batch, NON_DURABLE, CALLBACKS), ADMIN_TIMEOUT);
+                                                    db.writeWithOptions(batch, NON_DURABLE, CALLBACKS), ADMIN_TIMEOUT)
+                                                    .close();
                                             batch.close();
                                             batch = new WriteBatch();
                                             batched = 0;
@@ -297,7 +298,8 @@ final class SlateDbCanonicalImporter {
             }
             if (batched > 0) {
                 SlateDbFutures.await(
-                        db.writeWithOptions(batch, NON_DURABLE, CALLBACKS), ADMIN_TIMEOUT);
+                        db.writeWithOptions(batch, NON_DURABLE, CALLBACKS), ADMIN_TIMEOUT)
+                        .close();
             }
         } finally {
             batch.close();

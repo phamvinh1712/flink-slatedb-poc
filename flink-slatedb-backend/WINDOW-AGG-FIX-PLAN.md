@@ -118,7 +118,7 @@ Confirm both failures still reproduce:
 cd flink-slatedb-backend
 mvn -q test-compile
 SQL_MATRIX_DEBUG=1 java --enable-native-access=ALL-UNNAMED \
-    -Djava.library.path=../flink-slatedb-e2e/native \
+    -Djava.library.path=native \
     -cp "target/classes:target/test-classes:$(cat cp.txt)" \
     io.slatedb.flink.state.sql.SlateDbSqlMatrixTest win_tumble_onephase_diag,win_tumble_proctime
 ```

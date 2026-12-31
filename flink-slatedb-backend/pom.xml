@@ -16,8 +16,8 @@
     and needs the FFM API, so the floor here is JDK 22. The constraint runs one way: a JDK 23
     build reads Flink's version-55 classes fine.
 
-    JDK 21 does NOT work, even though it ships java.lang.foreign, because all 444 classes in
-    slatedb-uniffi-0.14.1.jar are version 66 and a 21 runtime rejects them with
+    JDK 21 does NOT work, even though it ships java.lang.foreign, because all 523 classes in
+    slatedb-uniffi-0.18.1.jar are version 66 and a 21 runtime rejects them with
     UnsupportedClassVersionError before any API is touched. The enable-preview flag does not help.
     Flink officially supports 17 and 21 only, so every supported Flink JVM is below this floor.
     Root README §16.3.
@@ -34,7 +34,7 @@
     <maven.compiler.release>23</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <flink.version>2.3.0</flink.version>
-    <slatedb.version>0.14.1</slatedb.version>
+    <slatedb.version>0.18.1</slatedb.version>
   </properties>
 
   <dependencies>
@@ -165,7 +165,7 @@
         <version>3.5.4</version>
         <configuration>
           <argLine>
-            --enable-native-access=ALL-UNNAMED -Djava.library.path=${project.basedir}/../flink-slatedb-e2e/native
+            --enable-native-access=ALL-UNNAMED -Djava.library.path=${project.basedir}/native
           </argLine>
           <!-- Explicit, not just "the main()-only classes have no @Test/@TestTemplate methods so
                JUnit finds nothing": an explicit include is a build guarantee, an implicit skip is not. -->

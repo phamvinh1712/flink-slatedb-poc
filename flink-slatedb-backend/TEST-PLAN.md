@@ -77,12 +77,12 @@ These apply to every new test. Most of them come from mistakes already made once
    mvn -q test-compile
    mvn -q dependency:build-classpath -Dmdep.outputFile=cp.txt -Dmdep.includeScope=test
    java --enable-native-access=ALL-UNNAMED \
-        -Djava.library.path=../flink-slatedb-e2e/native \
+        -Djava.library.path=native \
         -cp "target/classes:target/test-classes:$(cat cp.txt)" \
         io.slatedb.flink.state.sql.SlateDbSqlMatrixTest
    ```
 
-   The native library is `../flink-slatedb-e2e/native/libslatedb_uniffi.dylib`. Without the
+   The native library is `native/libslatedb_uniffi.dylib`. Without the
    two JVM flags the first SlateDB call dies with `UnsatisfiedLinkError`.
 7. Regenerate `cp.txt` after every pom change. The old one has no table jars.
 8. Restores use CLAIM mode. `supportsNoClaimRestoreMode()` returns false.
@@ -458,7 +458,7 @@ Steps:
 3. `SlateDbStateBackendV2Test`: `getStateBackend()` returns a `SlateDbStateBackend`
    configured with a fresh temp dir per test, `file:///` store, rules from section 3.5.
 4. Add surefire 3.x with
-   `<argLine>--enable-native-access=ALL-UNNAMED -Djava.library.path=${project.basedir}/../flink-slatedb-e2e/native</argLine>`
+   `<argLine>--enable-native-access=ALL-UNNAMED -Djava.library.path=${project.basedir}/native</argLine>`
    so `mvn test` runs it. The five `main()` tests stay outside surefire.
 
 This is the one phase allowed to fail. If the dependency chain or the mock environment fights
@@ -569,7 +569,7 @@ cd "$(dirname "$0")"
 mvn -q test-compile
 mvn -q dependency:build-classpath -Dmdep.outputFile=cp.txt -Dmdep.includeScope=test
 CP="target/classes:target/test-classes:$(cat cp.txt)"
-FLAGS="--enable-native-access=ALL-UNNAMED -Djava.library.path=../flink-slatedb-e2e/native"
+FLAGS="--enable-native-access=ALL-UNNAMED -Djava.library.path=native"
 for T in \
   io.slatedb.flink.state.SlateDbStateBackendLoadTest \
   io.slatedb.flink.state.SlateDbBackendJobTest \

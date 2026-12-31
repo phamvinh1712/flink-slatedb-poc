@@ -29,7 +29,7 @@ import java.util.TreeMap;
  *
  * <pre>
  * mvn -q test-compile
- * java --enable-native-access=ALL-UNNAMED -Djava.library.path=../flink-slatedb-e2e/native \
+ * java --enable-native-access=ALL-UNNAMED -Djava.library.path=native \
  *      -cp "target/classes:target/test-classes:$(cat cp.txt)" \
  *      io.slatedb.flink.state.SlateDbWindowStateDump /abs/path/to/g0
  * </pre>

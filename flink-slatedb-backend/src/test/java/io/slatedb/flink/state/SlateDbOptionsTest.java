@@ -204,6 +204,11 @@ class SlateDbOptionsTest {
     }
 
     @Test
+    void settingsWalEnabledIsRejectedBecauseARestoreCloneNeedsTheWalOff() {
+        assertRejected(SlateDbOptions.SETTINGS_PREFIX + "wal_enabled", "true");
+    }
+
+    @Test
     void gcMinAgeBelowTheSafetyWindowIsRejectedOnEveryPath() {
         assertRejected(
                 SlateDbOptions.SETTINGS_PREFIX + "garbage_collector_options.manifest_options.min_age",

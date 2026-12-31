@@ -41,8 +41,15 @@ else
   CLASSPATH_STATUS="PASS"
 fi
 
+if [ ! -f native/libslatedb_uniffi.dylib ]; then
+  mkdir -p native
+  (cd native && unzip -oj \
+    ~/.m2/repository/io/slatedb/slatedb-uniffi/0.18.1/slatedb-uniffi-0.18.1.jar \
+    'darwin-aarch64/libslatedb_uniffi.dylib')
+fi
+
 CP="target/classes:target/test-classes:$(cat cp.txt)"
-FLAGS="--enable-native-access=ALL-UNNAMED -Djava.library.path=../flink-slatedb-e2e/native"
+FLAGS="--enable-native-access=ALL-UNNAMED -Djava.library.path=native"
 
 # Opt-in (TEST-SPEED-PLAN.md Phase 3): PARALLEL=3 runs the main loop's non-chaos suites through a
 # small job pool instead of one at a time. Unset, or any value that is not a positive integer,
