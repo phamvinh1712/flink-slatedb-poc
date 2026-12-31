@@ -30,8 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.Executor;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -73,7 +72,7 @@ class SlateDbStateExecutor implements StateExecutor {
      * Where completion callbacks run; SlateDB's own futures complete on its internal runtime, and
      * doing Flink-side work there would block the native pollers.
      */
-    private final ExecutorService callbackPool;
+    private final Executor callbackPool = SlateDbCallbackPool.executor();
 
     private final AtomicInteger activeBatches = new AtomicInteger();
 
@@ -85,14 +84,6 @@ class SlateDbStateExecutor implements StateExecutor {
         this.db = db;
         this.maxInFlightReads = maxInFlightReads;
         this.readPermits = new Semaphore(maxInFlightReads);
-        this.callbackPool =
-                Executors.newFixedThreadPool(
-                        Math.max(2, Runtime.getRuntime().availableProcessors() / 2),
-                        r -> {
-                            Thread t = new Thread(r, "slatedb-state-callback");
-                            t.setDaemon(true);
-                            return t;
-                        });
     }
 
     @Override
@@ -295,7 +286,7 @@ class SlateDbStateExecutor implements StateExecutor {
                     SlateDbInnerTable<?> table = table(request);
                     byte[] key = table.serializeKey(request);
                     traceRequest(batch, request, key, -1);
-                    return db.get(key)
+                    return db.get(key, callbackPool)
                             .thenAcceptAsync(
                                     bytes -> {
                                         try {
@@ -316,7 +307,7 @@ class SlateDbStateExecutor implements StateExecutor {
                 () -> {
                     byte[] key = table(request).serializeKey(request);
                     traceRequest(batch, request, key, -1);
-                    return db.get(key)
+                    return db.get(key, callbackPool)
                             .thenAcceptAsync(
                                     bytes -> batch.resolved.put(request, bytes), callbackPool);
                 });
@@ -385,7 +376,7 @@ class SlateDbStateExecutor implements StateExecutor {
                 request,
                 () -> {
                     byte[] prefix = mapTable(request).serializePrefix(request);
-                    return db.scanPrefix(prefix, WHOLE_KEYSPACE)
+                    return db.scanPrefix(prefix, WHOLE_KEYSPACE, callbackPool)
                             .thenComposeAsync(
                                     iterator ->
                                             iterator.next(callbackPool)
@@ -411,7 +402,7 @@ class SlateDbStateExecutor implements StateExecutor {
                 () -> {
                     byte[] prefix = mapTable(request).serializePrefix(request);
                     List<byte[]> keys = new ArrayList<>();
-                    return db.scanPrefix(prefix, WHOLE_KEYSPACE)
+                    return db.scanPrefix(prefix, WHOLE_KEYSPACE, callbackPool)
                             .thenComposeAsync(
                                     iterator ->
                                             collectKeys(iterator, keys)
@@ -463,7 +454,7 @@ class SlateDbStateExecutor implements StateExecutor {
             return CompletableFuture.completedFuture(null);
         }
 
-        return db.writeWithOptions(wb, NON_DURABLE)
+        return db.writeWithOptions(wb, NON_DURABLE, callbackPool)
                 .handleAsync(
                         (handle, err) -> {
                             wb.close();
@@ -650,7 +641,7 @@ class SlateDbStateExecutor implements StateExecutor {
                     if (from == null) {
                         byte[] prefix = table.serializePrefix(request);
                         userKeyOffset = prefix.length;
-                        opened = db.scanPrefix(prefix, WHOLE_KEYSPACE);
+                        opened = db.scanPrefix(prefix, WHOLE_KEYSPACE, callbackPool);
                     } else {
                         userKeyOffset = from.userKeyOffset;
                         opened = CompletableFuture.completedFuture(from.dbIterator);
@@ -780,7 +771,6 @@ class SlateDbStateExecutor implements StateExecutor {
             }
         }
         int stragglers = activeBatches.get();
-        callbackPool.shutdown();
         if (stragglers > 0) {
             LOG.warn(
                     "SlateDB state executor shut down with {} batches still in flight after {}. "

@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.concurrent.Executor;
 
 /**
  * Owns one subtask's SlateDB database: opens it, restores it, checkpoints it, closes it. A restore
@@ -49,6 +50,8 @@ import java.util.OptionalLong;
 class SlateDbResource implements Closeable {
 
     private static final Logger LOG = LoggerFactory.getLogger(SlateDbResource.class);
+
+    private static final Executor CALLBACKS = SlateDbCallbackPool.executor();
 
     /**
      * Durability off for the restore copy: each batch is flushed explicitly afterward, so a durable
@@ -247,7 +250,7 @@ class SlateDbResource implements Closeable {
         // Required, or SlateDB keeps its no-op recorder and reports nothing (§18); it outlives the
         // builder, and SlateDbMetrics reads it on each scrape.
         builder.withMetricsRecorder(metricsRecorder);
-        db = builder.build().get();
+        db = builder.build(CALLBACKS).get();
 
         admin = new AdminBuilder(dbPath, store).build();
 
@@ -299,7 +302,7 @@ class SlateDbResource implements Closeable {
             builder.withSettings(settings);
         }
         builder.withMetricsRecorder(metricsRecorder);
-        db = builder.build().get();
+        db = builder.build(CALLBACKS).get();
 
         admin = new AdminBuilder(dbPath, store).build();
 
@@ -359,7 +362,7 @@ class SlateDbResource implements Closeable {
     /** Whether a path holds a database. Null manifest means nothing has ever been written there. */
     private boolean databaseExistsAt(String path) throws Exception {
         try (Admin probe = new AdminBuilder(path, store).build()) {
-            return probe.readManifest(null).get() != null;
+            return probe.readManifest(null, CALLBACKS).get() != null;
         } catch (Exception e) {
             // Not answering isn't the same as empty; treating it that way could clone over the old database.
             throw new FlinkRuntimeException(
@@ -396,7 +399,7 @@ class SlateDbResource implements Closeable {
     private void sweepBelow(String path, long below) {
         List<Checkpoint> pinned;
         try (Admin sourceAdmin = new AdminBuilder(path, store).build()) {
-            pinned = sourceAdmin.listCheckpoints(null).get();
+            pinned = sourceAdmin.listCheckpoints(null, CALLBACKS).get();
 
             List<Checkpoint> candidates = new ArrayList<>();
             for (Checkpoint checkpoint : pinned) {
@@ -418,7 +421,7 @@ class SlateDbResource implements Closeable {
             for (int i = toKeep; i < candidates.size(); i++) {
                 Checkpoint checkpoint = candidates.get(i);
                 try {
-                    sourceAdmin.deleteCheckpoint(checkpoint.id()).get();
+                    sourceAdmin.deleteCheckpoint(checkpoint.id(), CALLBACKS).get();
                     deleted++;
                 } catch (Exception e) {
                     LOG.warn(
@@ -525,7 +528,7 @@ class SlateDbResource implements Closeable {
         if (copied > 0) {
             // Flushes what was just copied into SSTs instead of leaving it in the memtable. SlateDB would
             // flush on its own eventually, but the copy's size follows how far the job scaled down.
-            db.flushWithOptions(new FlushOptions(FlushType.MEM_TABLE)).get();
+            db.flushWithOptions(new FlushOptions(FlushType.MEM_TABLE), CALLBACKS).get();
         }
         return copied;
     }
@@ -570,17 +573,17 @@ class SlateDbResource implements Closeable {
         long untranslated = 0;
         try (DbReaderBuilder readerBuilder = new DbReaderBuilder(source.dbPath(), readStore)) {
             readerBuilder.withCheckpointId(source.slateCheckpointId());
-            DbReader reader = readerBuilder.build().get();
+            DbReader reader = readerBuilder.build(CALLBACKS).get();
             try {
-                DbIterator iterator = reader.scan(range).get();
+                DbIterator iterator = reader.scan(range, CALLBACKS).get();
                 try {
                     WriteBatch batch = new WriteBatch();
                     int batched = 0;
                     long batchedBytes = 0;
                     try {
-                        for (KeyValue kv = iterator.next().get();
+                        for (KeyValue kv = iterator.next(CALLBACKS).get();
                                 kv != null;
-                                kv = iterator.next().get()) {
+                                kv = iterator.next(CALLBACKS).get()) {
                             byte[] key = kv.key();
                             Integer target = idTranslation.get(keyEncoder.extractStateId(key));
                             if (target == null) {
@@ -594,7 +597,7 @@ class SlateDbResource implements Closeable {
                             copied++;
                             if (batched >= COPY_BATCH_ENTRIES || batchedBytes >= COPY_BATCH_BYTES) {
                                 // A batch is single-use, so committing one means starting another.
-                                db.writeWithOptions(batch, NON_DURABLE).get();
+                                db.writeWithOptions(batch, NON_DURABLE, CALLBACKS).get();
                                 batch.close();
                                 batch = new WriteBatch();
                                 batched = 0;
@@ -602,7 +605,7 @@ class SlateDbResource implements Closeable {
                             }
                         }
                         if (batched > 0) {
-                            db.writeWithOptions(batch, NON_DURABLE).get();
+                            db.writeWithOptions(batch, NON_DURABLE, CALLBACKS).get();
                         }
                     } finally {
                         batch.close();
@@ -611,7 +614,7 @@ class SlateDbResource implements Closeable {
                     iterator.close();
                 }
             } finally {
-                reader.shutdown().get();
+                reader.shutdown(CALLBACKS).get();
                 reader.close();
             }
         }
@@ -651,7 +654,7 @@ class SlateDbResource implements Closeable {
             clone.withClonePath(dbPath);
             clone.withObjectStore(cloneStore);
             clone.withProjectionRange(projection);
-            clone.build().get();
+            clone.build(CALLBACKS).get();
         }
 
         LOG.info(
@@ -683,13 +686,13 @@ class SlateDbResource implements Closeable {
             throw new FlinkRuntimeException(
                     "Cannot checkpoint SlateDB state at " + dbPath + ": the database is closed");
         }
-        db.flushWithOptions(new FlushOptions(FlushType.MEM_TABLE)).get();
+        db.flushWithOptions(new FlushOptions(FlushType.MEM_TABLE), CALLBACKS).get();
 
         Long lifetime = isSavepoint || checkpointLifetimeMs <= 0 ? null : checkpointLifetimeMs;
         String name =
                 (isSavepoint ? SAVEPOINT_NAME_PREFIX : CHECKPOINT_NAME_PREFIX) + flinkCheckpointId;
         CheckpointOptions options = new CheckpointOptions(lifetime, null, name);
-        CheckpointCreateResult result = admin.createDetachedCheckpoint(options).get();
+        CheckpointCreateResult result = admin.createDetachedCheckpoint(options, CALLBACKS).get();
 
         LOG.debug(
                 "SlateDB checkpoint {} (manifest {}) for Flink {} {}",
@@ -729,12 +732,12 @@ class SlateDbResource implements Closeable {
 
         try {
             int refreshed = 0;
-            for (Checkpoint checkpoint : admin.listCheckpoints(null).get()) {
+            for (Checkpoint checkpoint : admin.listCheckpoints(null, CALLBACKS).get()) {
                 if (flinkCheckpointIdOf(checkpoint).isEmpty()) {
                     // An unnamed pin belongs to a clone; this backend doesn't own its lifetime.
                     continue;
                 }
-                admin.refreshCheckpoint(checkpoint.id(), checkpointLifetimeMs).get();
+                admin.refreshCheckpoint(checkpoint.id(), checkpointLifetimeMs, CALLBACKS).get();
                 refreshed++;
             }
             LOG.debug(
@@ -764,7 +767,7 @@ class SlateDbResource implements Closeable {
             return;
         }
         try {
-            admin.deleteCheckpoint(slateCheckpointId).get();
+            admin.deleteCheckpoint(slateCheckpointId, CALLBACKS).get();
         } catch (Exception e) {
             // A checkpoint that won't delete is just wasted disk. Logged and skipped, since throwing here
             // would fail the job over a cleanup problem.
@@ -781,7 +784,7 @@ class SlateDbResource implements Closeable {
     public synchronized void close() {
         if (db != null) {
             try {
-                db.shutdown().get();
+                db.shutdown(CALLBACKS).get();
             } catch (Exception e) {
                 LOG.warn("SlateDB shutdown failed for {}", dbPath, e);
             }

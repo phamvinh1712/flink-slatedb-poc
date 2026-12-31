@@ -17,6 +17,7 @@ import org.apache.flink.runtime.asyncprocessing.EpochManager;
 import org.apache.flink.runtime.asyncprocessing.RecordContext;
 import org.apache.flink.runtime.asyncprocessing.StateRequest;
 import org.apache.flink.runtime.asyncprocessing.StateRequestType;
+import org.apache.flink.runtime.checkpoint.CheckpointOptions;
 import org.apache.flink.runtime.state.VoidNamespace;
 import org.apache.flink.runtime.state.VoidNamespaceSerializer;
 import org.apache.flink.util.function.BiFunctionWithException;
@@ -31,7 +32,9 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -528,6 +531,60 @@ class SlateDbExecutorOperationTest extends SlateDbStateTestBase {
             setCurrentContext("record", key);
             assertThat(list.get()).as("round %d", round).containsExactly(1L, 2L);
             drain();
+        }
+    }
+
+    @Test
+    void requestsAndSnapshotsCompleteWhileEveryCommonPoolWorkerIsBlocked() throws Exception {
+        ValueState<Long> value = longValueState("v");
+        int workers = ForkJoinPool.commonPool().getParallelism();
+        CountDownLatch blocked = new CountDownLatch(workers);
+        CountDownLatch release = new CountDownLatch(1);
+        for (int i = 0; i < workers; i++) {
+            ForkJoinPool.commonPool()
+                    .execute(
+                            () -> {
+                                blocked.countDown();
+                                try {
+                                    release.await();
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                }
+                            });
+        }
+        assertThat(blocked.await(10, TimeUnit.SECONDS)).isTrue();
+
+        try {
+            RecordContext<String> ctx = recordContext("k1");
+            TestAsyncFuture<Long> read = future();
+            executor.executeBatchRequests(
+                            containerOf(request(value, StateRequestType.VALUE_UPDATE, 7L, ctx, future())))
+                    .get(10, TimeUnit.SECONDS);
+            executor.executeBatchRequests(
+                            containerOf(request(value, StateRequestType.VALUE_GET, null, ctx, read)))
+                    .get(10, TimeUnit.SECONDS);
+            assertThat(read.get(2, TimeUnit.SECONDS)).isEqualTo(7L);
+
+            Thread snapshotThread =
+                    new Thread(
+                            () -> {
+                                try {
+                                    keyedBackend
+                                            .snapshot(
+                                                    1L,
+                                                    1L,
+                                                    null,
+                                                    CheckpointOptions.forCheckpointWithDefaultLocation())
+                                            .get();
+                                } catch (Exception e) {
+                                    throw new IllegalStateException(e);
+                                }
+                            });
+            snapshotThread.start();
+            snapshotThread.join(10_000);
+            assertThat(snapshotThread.isAlive()).as("snapshot still waiting on the common pool").isFalse();
+        } finally {
+            release.countDown();
         }
     }
 

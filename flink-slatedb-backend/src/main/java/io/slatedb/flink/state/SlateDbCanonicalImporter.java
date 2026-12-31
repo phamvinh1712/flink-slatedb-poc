@@ -35,6 +35,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Executor;
 
 /**
  * Imports a RocksDB/ForSt canonical savepoint straight into a fresh SlateDB database:
@@ -63,6 +64,8 @@ import java.util.Set;
 final class SlateDbCanonicalImporter {
 
     private static final Logger LOG = LoggerFactory.getLogger(SlateDbCanonicalImporter.class);
+
+    private static final Executor CALLBACKS = SlateDbCallbackPool.executor();
 
     /**
      * Durability off: {@link #importRows} flushes explicitly once after the last batch, so a durable
@@ -275,7 +278,7 @@ final class SlateDbCanonicalImporter {
                                         batchedBytes += slateKey.length + value.length;
                                         imported++;
                                         if (batched >= BATCH_ENTRIES || batchedBytes >= BATCH_BYTES) {
-                                            db.writeWithOptions(batch, NON_DURABLE).get();
+                                            db.writeWithOptions(batch, NON_DURABLE, CALLBACKS).get();
                                             batch.close();
                                             batch = new WriteBatch();
                                             batched = 0;
@@ -289,14 +292,14 @@ final class SlateDbCanonicalImporter {
                 }
             }
             if (batched > 0) {
-                db.writeWithOptions(batch, NON_DURABLE).get();
+                db.writeWithOptions(batch, NON_DURABLE, CALLBACKS).get();
             }
         } finally {
             batch.close();
         }
 
         if (imported > 0) {
-            db.flushWithOptions(new FlushOptions(FlushType.MEM_TABLE)).get();
+            db.flushWithOptions(new FlushOptions(FlushType.MEM_TABLE), CALLBACKS).get();
         }
         return imported;
     }
