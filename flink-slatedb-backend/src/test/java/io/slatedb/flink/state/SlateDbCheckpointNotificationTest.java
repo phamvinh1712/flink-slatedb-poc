@@ -150,6 +150,54 @@ class SlateDbCheckpointNotificationTest extends SlateDbStateTestBase {
         drain();
     }
 
+    private ValueState<Long> stateOnBackendRetainingTwo() throws Exception {
+        numRetainedCheckpoints = 2;
+        keyedBackend.close();
+        keyedBackend = createBackend(env, Collections.emptyList());
+        wireExecutionController();
+        return longValueState("v");
+    }
+
+    private SnapshotResult<KeyedStateHandle> updateAndSnapshot(ValueState<Long> state, long checkpointId)
+            throws Exception {
+        setCurrentContext("record", "k1");
+        state.asyncUpdate(checkpointId);
+        drain();
+        return snapshot(checkpointId);
+    }
+
+    @Test
+    void unconfirmedSnapshotTakesNoRetentionSlotFromACompletedCheckpoint() throws Exception {
+        ValueState<Long> state = stateOnBackendRetainingTwo();
+
+        SnapshotResult<KeyedStateHandle> firstCompleted = updateAndSnapshot(state, 1L);
+        keyedBackend.notifyCheckpointComplete(1L);
+        updateAndSnapshot(state, 2L);
+        updateAndSnapshot(state, 3L);
+        keyedBackend.notifyCheckpointComplete(3L);
+
+        restoreFrom(firstCompleted.getJobManagerOwnedSnapshot());
+        ValueState<Long> restored = longValueState("v");
+        setCurrentContext("record", "k1");
+        assertThat(restored.value()).isEqualTo(1L);
+        drain();
+    }
+
+    @Test
+    void unconfirmedSnapshotLosesItsPinOnceEveryRetainedCheckpointIsNewer() throws Exception {
+        ValueState<Long> state = stateOnBackendRetainingTwo();
+
+        updateAndSnapshot(state, 1L);
+        keyedBackend.notifyCheckpointComplete(1L);
+        SnapshotResult<KeyedStateHandle> unconfirmed = updateAndSnapshot(state, 2L);
+        updateAndSnapshot(state, 3L);
+        keyedBackend.notifyCheckpointComplete(3L);
+        updateAndSnapshot(state, 4L);
+        keyedBackend.notifyCheckpointComplete(4L);
+
+        assertThatThrownBy(() -> restoreFrom(unconfirmed.getJobManagerOwnedSnapshot())).isNotNull();
+    }
+
     // Row 3: snapshot failure leaks nothing.
     //
     // Tried first: pointing the backend's root at a read-only directory before snapshotting a

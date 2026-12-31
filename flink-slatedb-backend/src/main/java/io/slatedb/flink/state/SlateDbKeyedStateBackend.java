@@ -333,12 +333,10 @@ public class SlateDbKeyedStateBackend<K> implements AsyncKeyedStateBackend<K> {
     }
 
     /**
-     * Everything strictly older than {@code checkpointId} still in {@link #pendingCheckpoints} has also
-     * completed, since Flink guarantees only that a call implies every earlier checkpoint succeeded
-     * too, so all of it moves to {@link #completedCheckpoints}. Only what falls outside the newest
-     * {@link #numRetainedCheckpoints} gets unpinned; before this, everything older was deleted
-     * regardless of retention count, breaking {@code state.checkpoints.num-retained} above 1
-     * (DESIGN-GAP-PLAN.md Phase 2).
+     * Only {@code checkpointId} moves to {@link #completedCheckpoints}. Flink's contract lets an older
+     * checkpoint still in {@link #pendingCheckpoints} have failed, so it takes no retention slot. What
+     * falls outside the newest {@link #numRetainedCheckpoints} completed gets unpinned, and so does
+     * every pending pin older than all of them (DESIGN-GAP-PLAN.md Phase 2).
      */
     @Override
     public void notifyCheckpointComplete(long checkpointId) {
@@ -346,13 +344,16 @@ public class SlateDbKeyedStateBackend<K> implements AsyncKeyedStateBackend<K> {
         if (slateId != null) {
             completedCheckpoints.put(checkpointId, slateId);
         }
-        NavigableMap<Long, String> alsoCompleted = pendingCheckpoints.headMap(checkpointId, false);
-        completedCheckpoints.putAll(alsoCompleted);
-        alsoCompleted.clear();
 
         while (completedCheckpoints.size() > numRetainedCheckpoints) {
             Map.Entry<Long, String> oldest = completedCheckpoints.pollFirstEntry();
             resource.deleteCheckpoint(oldest.getValue());
+        }
+        if (completedCheckpoints.size() == numRetainedCheckpoints) {
+            NavigableMap<Long, String> olderThanEveryRetained =
+                    pendingCheckpoints.headMap(completedCheckpoints.firstKey(), false);
+            olderThanEveryRetained.values().forEach(resource::deleteCheckpoint);
+            olderThanEveryRetained.clear();
         }
 
         // Pushes the expiry of what's still pinned forward, on a finite checkpoint.lifetime (a no-op on
