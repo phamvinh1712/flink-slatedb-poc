@@ -1,5 +1,7 @@
 package io.slatedb.flink.state;
 
+import org.apache.flink.api.common.state.v2.ListState;
+import org.apache.flink.api.common.state.v2.ListStateDescriptor;
 import org.apache.flink.api.common.state.v2.MapState;
 import org.apache.flink.api.common.state.v2.MapStateDescriptor;
 import org.apache.flink.api.common.state.v2.ReducingState;
@@ -469,6 +471,64 @@ class SlateDbExecutorOperationTest extends SlateDbStateTestBase {
         assertThat(get2Future.get(2, TimeUnit.SECONDS))
                 .as("get2 arrived after the add in this container and its own wave, so it must see it")
                 .isEqualTo(5L);
+    }
+
+    @Test
+    void laterBatchWriteToTheSameKeyWinsWhileTheEarlierBatchStillReads() throws Exception {
+        ValueState<Long> value = longValueState("v");
+
+        for (int round = 0; round < 20; round++) {
+            String key = "k" + round;
+            RecordContext<String> ctx = recordContext(key);
+            StateRequest<String, ?, Void, Long> unrelatedRead =
+                    request(value, StateRequestType.VALUE_GET, null, recordContext("other"), future());
+            StateRequest<String, ?, Long, Void> earlierWrite =
+                    request(value, StateRequestType.VALUE_UPDATE, 1L, ctx, future());
+            StateRequest<String, ?, Long, Void> laterWrite =
+                    request(value, StateRequestType.VALUE_UPDATE, 2L, ctx, future());
+
+            CompletableFuture<Void> earlierBatch =
+                    executor.executeBatchRequests(containerOf(unrelatedRead, earlierWrite));
+            CompletableFuture<Void> laterBatch =
+                    executor.executeBatchRequests(containerOf(laterWrite));
+            earlierBatch.get(10, TimeUnit.SECONDS);
+            laterBatch.get(10, TimeUnit.SECONDS);
+
+            setCurrentContext("record", key);
+            assertThat(value.value()).as("round %d", round).isEqualTo(2L);
+            drain();
+        }
+    }
+
+    @Test
+    void laterBatchListAddKeepsTheEarlierBatchListAddToTheSameKey() throws Exception {
+        ListState<Long> list =
+                keyedBackend.getOrCreateKeyedState(
+                        VoidNamespace.INSTANCE,
+                        VoidNamespaceSerializer.INSTANCE,
+                        new ListStateDescriptor<>("l", LongSerializer.INSTANCE));
+        ValueState<Long> value = longValueState("v");
+
+        for (int round = 0; round < 20; round++) {
+            String key = "k" + round;
+            RecordContext<String> ctx = recordContext(key);
+            StateRequest<String, ?, Void, Long> unrelatedRead =
+                    request(value, StateRequestType.VALUE_GET, null, recordContext("other"), future());
+            StateRequest<String, ?, Long, Void> earlierAdd =
+                    request(list, StateRequestType.LIST_ADD, 1L, ctx, future());
+            StateRequest<String, ?, Long, Void> laterAdd =
+                    request(list, StateRequestType.LIST_ADD, 2L, ctx, future());
+
+            CompletableFuture<Void> earlierBatch =
+                    executor.executeBatchRequests(containerOf(unrelatedRead, earlierAdd));
+            CompletableFuture<Void> laterBatch = executor.executeBatchRequests(containerOf(laterAdd));
+            earlierBatch.get(10, TimeUnit.SECONDS);
+            laterBatch.get(10, TimeUnit.SECONDS);
+
+            setCurrentContext("record", key);
+            assertThat(list.get()).as("round %d", round).containsExactly(1L, 2L);
+            drain();
+        }
     }
 
     /**

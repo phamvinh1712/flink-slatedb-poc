@@ -35,6 +35,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Runs batches of state requests against SlateDB: the piece that decides whether the backend keeps
@@ -75,6 +76,9 @@ class SlateDbStateExecutor implements StateExecutor {
     private final ExecutorService callbackPool;
 
     private final AtomicInteger activeBatches = new AtomicInteger();
+
+    private final AtomicReference<CompletableFuture<Void>> lastBatchSettled =
+            new AtomicReference<>(CompletableFuture.completedFuture(null));
     private volatile boolean shutdown;
 
     SlateDbStateExecutor(Db db, int maxInFlightReads) {
@@ -103,9 +107,11 @@ class SlateDbStateExecutor implements StateExecutor {
         activeBatches.incrementAndGet();
 
         CompletableFuture<Void> done = new CompletableFuture<>();
+        CompletableFuture<Void> earlierBatchesSettled =
+                lastBatchSettled.getAndSet(done.handle((ignored, err) -> null));
         try {
             List<SlateDbRequestContainer> waves = splitIntoWaves(batch);
-            runWaves(waves, 0)
+            runWaves(waves, 0, earlierBatchesSettled)
                     .whenComplete(
                             (ignored, err) -> {
                                 activeBatches.decrementAndGet();
@@ -129,15 +135,19 @@ class SlateDbStateExecutor implements StateExecutor {
     }
 
     /** Runs each wave's full read-then-write-then-iterate pass before starting the next. */
-    private CompletableFuture<Void> runWaves(List<SlateDbRequestContainer> waves, int index) {
+    private CompletableFuture<Void> runWaves(
+            List<SlateDbRequestContainer> waves,
+            int index,
+            CompletableFuture<Void> earlierBatchesSettled) {
         if (index >= waves.size()) {
             return CompletableFuture.completedFuture(null);
         }
         SlateDbRequestContainer wave = waves.get(index);
-        return readPhase(wave)
+        return readPhase(wave, earlierBatchesSettled)
+                .thenCompose(ignored -> earlierBatchesSettled)
                 .thenCompose(ignored -> writePhase(wave))
                 .thenCompose(ignored -> iterationPhase(wave))
-                .thenCompose(ignored -> runWaves(waves, index + 1));
+                .thenCompose(ignored -> runWaves(waves, index + 1, earlierBatchesSettled));
     }
 
     /**
@@ -246,7 +256,8 @@ class SlateDbStateExecutor implements StateExecutor {
         };
     }
 
-    private CompletableFuture<Void> readPhase(SlateDbRequestContainer batch) {
+    private CompletableFuture<Void> readPhase(
+            SlateDbRequestContainer batch, CompletableFuture<Void> earlierBatchesSettled) {
         List<CompletableFuture<Void>> pending = new ArrayList<>();
 
         for (StateRequest<?, ?, ?, ?> request : batch.reads) {
@@ -260,9 +271,11 @@ class SlateDbStateExecutor implements StateExecutor {
         for (StateRequest<?, ?, ?, ?> write : batch.writes) {
             if (SlateDbRequestContainer.needsReadBeforeWrite(write.getRequestType())) {
                 // Read-modify-write needs the current blob before the write batch is built.
+                earlierBatchesSettled.join();
                 pending.add(issueReadForWrite(batch, write));
             } else if (isMapClear(write)) {
                 // A map lives across many keys, so clearing it means finding out which ones exist.
+                earlierBatchesSettled.join();
                 pending.add(issueClearScan(batch, write));
             }
         }
